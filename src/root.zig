@@ -6,8 +6,9 @@
 //! depend on how it draws: comic archives and their page order, mokuro
 //! OCR sidecars, Yomitan dictionaries with Yomitan-style deinflection
 //! and ranking, the crop-and-encode behind an Anki card's image, the
-//! Anki note itself, and the prompt, request and reply of asking an AI
-//! about a bubble (the network calls are the app's).
+//! Anki note itself, the prompt, request and reply of asking an AI
+//! about a bubble (the network calls are the app's), and the learner
+//! model and study-mode quiz built on top of them.
 //!
 //! Each module's doc comment explains its own design; most were written
 //! as part of gw-read and still mention its UI as the caller they were
@@ -23,4 +24,6 @@ pub const crop = @import("crop.zig");
 pub const ai = @import("ai.zig");
 pub const ai_cache = @import("ai_cache.zig");
 pub const anki = @import("anki.zig");
+pub const learn = @import("learn.zig");
+pub const quiz = @import("quiz.zig");
 

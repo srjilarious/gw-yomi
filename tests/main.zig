@@ -18,6 +18,7 @@ const all_tests = blk: {
         testz.Group{ .name = "Crop Tests", .tag = "crop", .mod = @import("./crop_tests.zig") },
         testz.Group{ .name = "AI Tests", .tag = "ai", .mod = @import("./ai_tests.zig") },
         testz.Group{ .name = "Anki Tests", .tag = "anki", .mod = @import("./anki_tests.zig") },
+        testz.Group{ .name = "Learn Tests", .tag = "learn", .mod = @import("./learn_tests.zig") },
     }, .{});
 };
 
