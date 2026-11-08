@@ -8,7 +8,8 @@
 //! and ranking, the crop-and-encode behind an Anki card's image, the
 //! Anki note itself, the prompt, request and reply of asking an AI
 //! about a bubble (the network calls are the app's), and the learner
-//! model and study-mode quiz built on top of them.
+//! model, the study-mode quiz and the follow-up chat built on top of
+//! them.
 //!
 //! Each module's doc comment explains its own design; most were written
 //! as part of gw-read and still mention its UI as the caller they were
@@ -26,4 +27,5 @@ pub const ai_cache = @import("ai_cache.zig");
 pub const anki = @import("anki.zig");
 pub const learn = @import("learn.zig");
 pub const quiz = @import("quiz.zig");
+pub const chat = @import("chat.zig");
 

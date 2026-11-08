@@ -16,8 +16,9 @@ it draws.
 | `anki` | An Anki note: fields rendered as HTML (furigana alignment, cloze split, senses), the audio URL, and the AnkiConnect `addNote` request |
 | `ai` | Asking an AI about a bubble: the prompt, each provider's request body and headers (`requestHeaders`), and reading the answer back |
 | `ai_cache` | Answers cached in SQLite, keyed by provider, model and the exact prompt |
-| `learn` | The learner model: an append-only, one-file-per-device event log (lookups, marks, quiz answers, cards), the model folded from it, a JLPT-style frequency baseline, and a bubble scan into dictionary forms |
+| `learn` | The learner model: an append-only, one-file-per-device event log (lookups, marks, quiz answers, cards, chat explanations), the model folded from it, a JLPT-style frequency baseline, and a bubble scan into dictionary forms |
 | `quiz` | Study mode's guess-first question: the multiple-choice prompt, parsing and shuffling the answer, and the `learn` event for a pick |
+| `chat` | Follow-up questions about a translation: the stateless multi-turn prompt, the reply with its categorized vocab/grammar points, the `explain` events they log, and the cached transcript |
 
 There is no networking in gw-yomi: `ai` and `anki` build requests and read
 replies, and the app sends them (gw-read with `std.http`, wns-reader with

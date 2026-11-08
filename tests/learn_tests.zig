@@ -301,3 +301,118 @@ pub fn quizPromptListsUnfamiliarWordsAndTheLevelTest(_: std.Io, alloc: std.mem.A
     );
     try testz.expectTrue(std.mem.endsWith(u8, p.instructions, "JLPT N4."));
 }
+
+// ─── chat ───────────────────────────────────────────────────────────────
+
+const chat = @import("gw_yomi").chat;
+const ai_cache = @import("gw_yomi").ai_cache;
+
+pub fn learnExplainCountsAsHelpTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var m = learn.Model.init(alloc, .n5);
+    defer m.deinit();
+    var ev = event(1, .explain, "grammar:te-shimau");
+    ev.category = "conjugation";
+    try m.apply(ev);
+    const g = m.get("grammar:te-shimau").?;
+    try testz.expectEqual(g.explains, 1);
+    try testz.expectEqual(g.trouble(), 1);
+    // Common enough to be baseline-known, but the explanation wins.
+    try m.apply(event(2, .explain, "vocab:猫"));
+    try testz.expectEqual(m.status("vocab:猫", 10, .rank), .learning);
+}
+
+pub fn learnExplainEventRoundTripsCategoryAndNoteTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var ev = chat.explainEvent(.{ .item = "grammar:te-shimau", .category = "conjugation", .note = "Done, with regret." });
+    ev.id = "x";
+    ev.device = "laptop";
+    const line = try learn.encodeLine(alloc, ev);
+    defer alloc.free(line);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const back = try learn.parseLine(arena.allocator(), std.mem.trimEnd(u8, line, "\n"));
+    try testz.expectEqual(back.kind, .explain);
+    try testz.expectEqualStr(back.category.?, "conjugation");
+    try testz.expectEqualStr(back.note.?, "Done, with regret.");
+}
+
+pub fn chatParsesAFencedReplyAndNormalizesPointsTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var r = try chat.parse(alloc,
+        \\```json
+        \\{"answer":"ちゃった is a casual てしまった.","points":[
+        \\  {"item":"grammar:Te Shimau","category":"Conjugation","note":"Finished, often with regret."},
+        \\  {"item":"vocab: 食べる ","category":"vocabulary","note":"to eat"},
+        \\  {"item":"食べる","category":"vocabulary","note":"no prefix, dropped"},
+        \\  {"item":"grammar:x","category":"made-up","note":""}
+        \\]}
+        \\```
+    );
+    defer r.deinit();
+    try testz.expectEqualStr(r.answer, "ちゃった is a casual てしまった.");
+    try testz.expectEqual(r.points.len, 3);
+    try testz.expectEqualStr(r.points[0].item, "grammar:te-shimau");
+    try testz.expectEqualStr(r.points[0].category, "conjugation");
+    try testz.expectEqualStr(r.points[1].item, "vocab:食べる");
+    try testz.expectEqualStr(r.points[2].category, "other");
+}
+
+pub fn chatShowsAPlainTextReplyWithoutPointsTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var r = try chat.parse(alloc, "  It means {roughly} 'I ate it all'.\n");
+    defer r.deinit();
+    try testz.expectEqualStr(r.answer, "It means {roughly} 'I ate it all'.");
+    try testz.expectEqual(r.points.len, 0);
+}
+
+pub fn chatCategoryParsesLooseSpellingsTest(_: std.Io, _: std.mem.Allocator) !void {
+    try testz.expectEqual(chat.Category.parse("Sentence-Ending"), .sentence_ending);
+    try testz.expectEqual(chat.Category.parse("keigo"), .keigo);
+    try testz.expectEqual(chat.Category.parse("idiom"), .other);
+}
+
+pub fn chatPromptCarriesTheTranslationAndHistoryTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const p = try chat.buildPrompt(alloc, .{
+        .dialog = "食べちゃった",
+        .translation = "I ate it all.",
+        .history = &.{.{ .question = "Why ちゃ?", .answer = "Casual てしま." }},
+        .question = "Is it rude?",
+        .level = .n4,
+    });
+    defer p.deinit(alloc);
+    try testz.expectEqualStr(p.user,
+        \\Current bubble: 食べちゃった
+        \\
+        \\Translation shown to the reader:
+        \\I ate it all.
+        \\
+        \\Reader asked: Why ちゃ?
+        \\You answered: Casual てしま.
+        \\
+        \\Reader asks: Is it rude?
+        \\
+    );
+    try testz.expectTrue(std.mem.endsWith(u8, p.instructions, "about JLPT N4."));
+}
+
+pub fn chatTranscriptRoundTripsTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const turns = [_]chat.Turn{.{
+        .question = "Why?",
+        .answer = "Because.",
+        .points = &.{.{ .item = "grammar:kara", .category = "particle", .note = "reason" }},
+    }};
+    const text = try chat.encodeTranscript(alloc, &turns);
+    defer alloc.free(text);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const t = try chat.parseTranscript(arena.allocator(), text);
+    try testz.expectEqual(t.turns.len, 1);
+    try testz.expectEqualStr(t.turns[0].points[0].note, "reason");
+}
+
+pub fn chatKeyDiffersFromTheTranslationKeyTest(_: std.Io, _: std.mem.Allocator) !void {
+    var i_buf = "i".*;
+    var u_buf = "u".*;
+    const p: @import("gw_yomi").ai.Prompt = .{ .instructions = &i_buf, .user = &u_buf };
+    const k = ai_cache.key(.anthropic, "m", p);
+    const c = ai_cache.chatKey(.anthropic, "m", p);
+    try testz.expectTrue(!std.mem.eql(u8, &k, &c));
+    try testz.expectEqualStr(&c, &ai_cache.chatKey(.anthropic, "m", p));
+}

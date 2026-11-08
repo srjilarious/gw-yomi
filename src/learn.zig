@@ -149,6 +149,9 @@ pub const Kind = enum {
     quiz,
     /// An Anki card was made for `item`.
     card,
+    /// The AI explained `item` in a follow-up chat about a bubble
+    /// (chat.zig). Counts as needing help, like a lookup.
+    explain,
 };
 
 /// One line of the log. Optional fields are left out of the JSON when
@@ -173,6 +176,10 @@ pub const Event = struct {
     tags: ?[]const []const u8 = null,
     /// `quiz`: what the bubble tested (`Quiz.points`).
     items: ?[]const []const u8 = null,
+    /// `explain`: the AI's `chat.Category` for `item`, and its one-line
+    /// note on what it means in this bubble, kept for studying later.
+    category: ?[]const u8 = null,
+    note: ?[]const u8 = null,
     /// Where it happened: the book's title (never a path), the 1-based
     /// page, the block index, and the bubble's text.
     book: ?[]const u8 = null,
@@ -315,6 +322,8 @@ pub const Status = enum { unknown, learning, known };
 /// One item's history, folded from the log.
 pub const ItemState = struct {
     lookups: u32 = 0,
+    /// Times the AI explained it in a follow-up chat.
+    explains: u32 = 0,
     /// Quiz answers: bubbles that tested this item and were answered
     /// right, and wrong picks that blamed this item.
     correct: u32 = 0,
@@ -323,14 +332,14 @@ pub const ItemState = struct {
     /// The latest explicit mark and when it was made.
     mark: ?bool = null,
     mark_ts: i64 = 0,
-    /// When it last needed help (a lookup or a wrong pick).
+    /// When it last needed help (a lookup, an explanation or a wrong pick).
     help_ts: i64 = 0,
     last_ts: i64 = 0,
 
     /// How much trouble this item is giving, for `Model.weakest`: help
     /// needed counts for, right answers against.
     pub fn trouble(self: ItemState) i64 {
-        return @as(i64, self.lookups) + 2 * @as(i64, self.wrong) - @as(i64, self.correct);
+        return @as(i64, self.lookups) + @as(i64, self.explains) + 2 * @as(i64, self.wrong) - @as(i64, self.correct);
     }
 };
 
@@ -396,6 +405,13 @@ pub const Model = struct {
                 s.cards += 1;
                 s.last_ts = ev.ts;
             },
+            .explain => {
+                const k = ev.item orelse return;
+                const s = try self.entry(k);
+                s.explains += 1;
+                s.help_ts = ev.ts;
+                s.last_ts = ev.ts;
+            },
             .quiz => {
                 if (ev.correct orelse false) {
                     for (ev.items orelse &.{}) |k| {
@@ -430,7 +446,7 @@ pub const Model = struct {
     pub fn status(self: *const Model, key: []const u8, frequency: ?i64, order: dict.FrequencyOrder) Status {
         if (self.items.get(key)) |s| {
             if (s.mark) |m| if (s.mark_ts >= s.help_ts) return if (m) .known else .learning;
-            if (s.lookups > 0 or s.wrong > 0 or s.cards > 0 or s.mark != null) return .learning;
+            if (s.lookups > 0 or s.explains > 0 or s.wrong > 0 or s.cards > 0 or s.mark != null) return .learning;
         }
         if (self.baselineKnown(frequency, order)) return .known;
         return .unknown;

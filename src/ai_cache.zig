@@ -36,6 +36,19 @@ pub fn key(provider: ai.Provider, model: []const u8, prompt: ai.Prompt) Key {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+/// Where a bubble's follow-up chat (chat.zig's `Transcript`) is cached:
+/// `key` of the translation it follows, under a `chat` domain tag, so it
+/// sits in the same table without colliding with the translation itself
+/// and goes stale with it (a new style or model starts a new chat).
+pub fn chatKey(provider: ai.Provider, model: []const u8, translation: ai.Prompt) Key {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("chat\x00");
+    h.update(&key(provider, model, translation));
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// What `put` records beside the answer -- for a human reading the file,
 /// not for lookup.
 pub const Meta = struct {

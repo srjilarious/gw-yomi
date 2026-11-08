@@ -1,6 +1,6 @@
 .{
     .name = .gw_yomi,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xce98676b6a614867,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
