@@ -21,6 +21,7 @@ depend on how it draws.
 | `ai_cache` | Answers cached in SQLite, keyed by provider, model and the exact prompt |
 | `learn` | The learner model: an append-only, one-file-per-device event log (lookups, marks, quiz answers, cards, chat explanations), the model folded from it, a JLPT-style frequency baseline, and a bubble scan into dictionary forms |
 | `quiz` | Study mode's guess-first question: the multiple-choice prompt, parsing and shuffling the answer, and the `learn` event for a pick |
+| `define` | An AI definition (reading, meaning, dictionary form) for a card's selection the dictionary doesn't have, in the context of its sentence |
 | `chat` | Follow-up questions about a translation: the stateless multi-turn prompt, the reply with its categorized vocab/grammar points, the `explain` events they log, and the cached transcript |
 
 There is no networking in gw-yomi: `ai` and `anki` build requests and read

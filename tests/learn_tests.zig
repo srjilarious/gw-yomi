@@ -416,3 +416,25 @@ pub fn chatKeyDiffersFromTheTranslationKeyTest(_: std.Io, _: std.mem.Allocator) 
     try testz.expectTrue(!std.mem.eql(u8, &k, &c));
     try testz.expectEqualStr(&c, &ai_cache.chatKey(.anthropic, "m", p));
 }
+
+// ─── define: an AI definition for a card's selection ────────────────────
+
+pub fn defineBuildsAPromptWithTheSentenceAndSelectionTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const define = @import("gw_yomi").define;
+    var p = try define.buildPrompt(alloc, .{ .text = "名の売れた", .sentence = "名の売れた医者だ", .medium = .novel, .level = .n3 });
+    defer p.deinit(alloc);
+    try testz.expectTrue(std.mem.startsWith(u8, p.instructions, define.app_rules));
+    try testz.expectTrue(std.mem.indexOf(u8, p.instructions, "JLPT N3") != null);
+    try testz.expectEqualStr(p.user, "Sentence: 名の売れた医者だ\nExpression: 名の売れた\n");
+}
+
+pub fn defineParsesTheJsonAnswerAndRefusesAnEmptyOneTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const define = @import("gw_yomi").define;
+    var d = try define.parse(alloc, "```json\n{\"reading\":\"なのうれた\",\"meaning\":\" well-known; famous \",\"form\":\"名の売れる\"}\n```");
+    defer d.deinit();
+    try testz.expectEqualStr(d.reading, "なのうれた");
+    try testz.expectEqualStr(d.meaning, "well-known; famous");
+    try testz.expectEqualStr(d.form, "名の売れる");
+    try testz.expectError(define.parse(alloc, "{\"reading\":\"な\",\"meaning\":\"\"}"), error.NoDefinition);
+    try testz.expectError(define.parse(alloc, "no idea"), error.NoDefinition);
+}

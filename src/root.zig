@@ -28,6 +28,7 @@ pub const anki = @import("anki.zig");
 pub const learn = @import("learn.zig");
 pub const quiz = @import("quiz.zig");
 pub const chat = @import("chat.zig");
+pub const define = @import("define.zig");
 pub const xml = @import("xml.zig");
 pub const epub = @import("epub.zig");
 pub const sentences = @import("sentences.zig");
