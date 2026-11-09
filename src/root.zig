@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! gw-yomi: the reading core shared by glyphwire's gw-read and the
-//! wns-reader Android app. Everything a manga reader needs that doesn't
-//! depend on how it draws: comic archives and their page order, mokuro
-//! OCR sidecars, Yomitan dictionaries with Yomitan-style deinflection
+//! wns-reader Android app. Everything a manga or novel reader needs that
+//! doesn't depend on how it draws: comic archives and their page order,
+//! mokuro OCR sidecars, EPUB packages and the sentences of their prose, Yomitan dictionaries with Yomitan-style deinflection
 //! and ranking, the crop-and-encode behind an Anki card's image, the
 //! Anki note itself, the prompt, request and reply of asking an AI
 //! about a bubble (the network calls are the app's), and the learner
@@ -28,4 +28,7 @@ pub const anki = @import("anki.zig");
 pub const learn = @import("learn.zig");
 pub const quiz = @import("quiz.zig");
 pub const chat = @import("chat.zig");
+pub const xml = @import("xml.zig");
+pub const epub = @import("epub.zig");
+pub const sentences = @import("sentences.zig");
 

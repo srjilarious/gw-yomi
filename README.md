@@ -1,12 +1,15 @@
 # gw-yomi
 
 The reading core shared by glyphwire's `gw-read` and the wns-reader
-Android app: everything a manga reader needs that doesn't depend on how
-it draws.
+Android app: everything a manga or novel reader needs that doesn't
+depend on how it draws.
 
 | Module | What |
 |---|---|
 | `archive` | Opening a book (`.cbz`/`.zip` in process, `.cbr`/`.cb7` via an external extractor, or a folder of images) and finding its mokuro sidecar |
+| `epub` | Reading an EPUB: the OPF package (metadata, manifest, spine, cover), the table of contents from the nav document or NCX, any file by its zip path, and a chapter's plain text by paragraph |
+| `xml` | The small XML tokenizer `epub` reads with |
+| `sentences` | Splitting a chapter's paragraphs into sentences, the ebook stand-in for a speech bubble |
 | `pages` | Which archive entries are pages, in natural order |
 | `mokuro` | Parsing mokuro OCR, reading order, hit testing, joining a bubble's lines, vertical layout |
 | `kana` | Yomitan's text normalizations and variants |
