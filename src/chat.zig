@@ -68,6 +68,24 @@ pub const app_rules =
     "Reply with only this JSON object -- no prose around it, no code fences:\n" ++
     "{\"answer\":\"...\",\"points\":[{\"item\":\"grammar:...\",\"category\":\"conjugation\",\"note\":\"...\"}]}";
 
+/// `app_rules` for a sentence of a novel: exact text, so no OCR caveat.
+pub const novel_rules =
+    "You are helping someone reading a Japanese novel understand one sentence. You are " ++
+    "given the sentence (sometimes with the sentences around it), the translation and notes " ++
+    "they were already shown, and any earlier questions in this conversation. Answer " ++
+    "their new question clearly and briefly, in plain text: no markdown tables, headings, bold or " ++
+    "bullet symbols, and no romanization unless asked.\n\n" ++
+    "Also list in `points` every Japanese word or grammar point your answer explains, so the " ++
+    "reader can study it later. Give each one:\n" ++
+    "- `item`: `vocab:<the word's dictionary form in Japanese>` or " ++
+    "`grammar:<short-english-kebab-name>` (e.g. `grammar:te-shimau`, `grammar:causative-passive`)\n" ++
+    "- `category`: one of particle, conjugation, auxiliary, sentence_ending, expression, keigo, " ++
+    "vocabulary, kanji, other\n" ++
+    "- `note`: one short sentence saying what it means or does here.\n" ++
+    "Leave `points` empty if the answer explains nothing Japanese.\n\n" ++
+    "Reply with only this JSON object -- no prose around it, no code fences:\n" ++
+    "{\"answer\":\"...\",\"points\":[{\"item\":\"grammar:...\",\"category\":\"conjugation\",\"note\":\"...\"}]}";
+
 /// One word or grammar point a reply explained.
 pub const Point = struct {
     /// A learn.zig item key.
@@ -86,6 +104,7 @@ pub const Turn = struct {
 
 pub const PromptInput = struct {
     dialog: []const u8,
+    medium: ai.Medium = .manga,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
     /// The translation the reader is asking about, as it was shown.
@@ -99,18 +118,23 @@ pub const PromptInput = struct {
 /// The two messages for the next question; send them like any other
 /// `ai.Prompt`.
 pub fn buildPrompt(alloc: std.mem.Allocator, in: PromptInput) !ai.Prompt {
+    const rules = switch (in.medium) {
+        .manga => app_rules,
+        .novel => novel_rules,
+    };
     const instructions = if (in.level != .none)
-        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ app_rules, in.level.label() })
+        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ rules, in.level.label() })
     else
-        try alloc.dupe(u8, app_rules);
+        try alloc.dupe(u8, rules);
     errdefer alloc.free(instructions);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    if (in.previous) |p| try w.print("Previous bubble: {s}\n", .{p});
-    try w.print("Current bubble: {s}\n", .{in.dialog});
-    if (in.next) |n| try w.print("Next bubble: {s}\n", .{n});
+    const unit = in.medium.unit();
+    if (in.previous) |p| try w.print("Previous {s}: {s}\n", .{ unit, p });
+    try w.print("Current {s}: {s}\n", .{ unit, in.dialog });
+    if (in.next) |n| try w.print("Next {s}: {s}\n", .{ unit, n });
     try w.print("\nTranslation shown to the reader:\n{s}\n", .{in.translation});
     for (in.history) |t| {
         try w.print("\nReader asked: {s}\nYou answered: {s}\n", .{ t.question, t.answer });

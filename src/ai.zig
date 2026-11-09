@@ -171,14 +171,47 @@ pub const app_rules =
     "Answer in short plain text: no markdown tables, headings, bold or bullet symbols, and no " ++
     "romanization unless asked.";
 
+/// What the reader is asking about: an OCR'd manga speech bubble, or a
+/// sentence of a novel (exact text, no recognition errors). It picks the
+/// instructions and what the prompt calls the text and where it is.
+pub const Medium = enum {
+    manga,
+    novel,
+
+    /// What the prompt calls the text: "bubble" or "sentence".
+    pub fn unit(self: Medium) []const u8 {
+        return switch (self) {
+            .manga => "bubble",
+            .novel => "sentence",
+        };
+    }
+
+    pub fn parse(text: []const u8) Medium {
+        return std.meta.stringToEnum(Medium, text) orelse .manga;
+    }
+};
+
+/// `app_rules` for a novel: the same contract, about a sentence of exact
+/// text instead of an OCR'd bubble.
+pub const novel_rules =
+    "You help someone read a Japanese novel. You are given one sentence, sometimes with the " ++
+    "sentences before and after it for context. " ++
+    "Give a natural English translation of the current sentence first, then brief notes on any " ++
+    "words or grammar a learner might miss. If a highlighted word is given, explain it in this " ++
+    "context. " ++
+    "Answer in short plain text: no markdown tables, headings, bold or bullet symbols, and no " ++
+    "romanization unless asked.";
+
 pub const PromptInput = struct {
     dialog: []const u8,
+    medium: Medium = .manga,
     highlight: ?[]const u8 = null,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
     /// The book's name -- a file name, never a path.
     title: ?[]const u8 = null,
-    /// 1-based, as the reader shows it.
+    /// 1-based, as the reader shows it: the page of a manga, the chapter
+    /// of a novel.
     page: ?usize = null,
 };
 
@@ -211,10 +244,14 @@ pub const Prompt = struct {
 /// Builds the two messages a request carries. Every piece is labelled
 /// so the model can tell the bubble it is asked about from its context.
 pub fn buildPrompt(alloc: std.mem.Allocator, style: []const u8, in: PromptInput) !Prompt {
+    const rules = switch (in.medium) {
+        .manga => app_rules,
+        .novel => novel_rules,
+    };
     const instructions = if (style.len > 0)
-        try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ app_rules, style })
+        try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ rules, style })
     else
-        try alloc.dupe(u8, app_rules);
+        try alloc.dupe(u8, rules);
     errdefer alloc.free(instructions);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -222,14 +259,15 @@ pub fn buildPrompt(alloc: std.mem.Allocator, style: []const u8, in: PromptInput)
     const w = &out.writer;
     if (in.title) |t| {
         try w.print("Book: {s}", .{t});
-        if (in.page) |p| try w.print(", page {d}", .{p});
+        if (in.page) |p| try w.print(", {s} {d}", .{ if (in.medium == .novel) "chapter" else "page", p });
         try w.writeAll("\n");
     } else if (in.page) |p| {
-        try w.print("Page {d}\n", .{p});
+        try w.print("{s} {d}\n", .{ if (in.medium == .novel) "Chapter" else "Page", p });
     }
-    if (in.previous) |p| try w.print("Previous bubble: {s}\n", .{p});
-    try w.print("Current bubble: {s}\n", .{in.dialog});
-    if (in.next) |n| try w.print("Next bubble: {s}\n", .{n});
+    const unit = in.medium.unit();
+    if (in.previous) |p| try w.print("Previous {s}: {s}\n", .{ unit, p });
+    try w.print("Current {s}: {s}\n", .{ unit, in.dialog });
+    if (in.next) |n| try w.print("Next {s}: {s}\n", .{ unit, n });
     if (in.highlight) |h| try w.print("Highlighted: {s}\n", .{h});
 
     return .{ .instructions = instructions, .user = try out.toOwnedSlice() };

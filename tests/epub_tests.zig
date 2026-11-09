@@ -332,3 +332,34 @@ pub fn sentencesAtFindsTheSentenceUnderAnOffsetTest(_: std.Io, alloc: std.mem.Al
     try testz.expectTrue(sentences.at(got, 1, 7) == null);
     try testz.expectTrue(sentences.at(got, 5, 0) == null);
 }
+
+// ─── prompts for a novel ────────────────────────────────────────────────
+
+pub fn novelPromptsAskAboutASentenceInAChapterTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const ai = yomi.ai;
+    var p = try ai.buildPrompt(alloc, "", .{ .dialog = "猫だ。", .previous = "一。", .medium = .novel, .title = "Neko", .page = 3 });
+    defer p.deinit(alloc);
+    try testz.expectEqualStr(p.instructions, ai.novel_rules);
+    try testz.expectTrue(std.mem.indexOf(u8, p.user, "Book: Neko, chapter 3\n") != null);
+    try testz.expectTrue(std.mem.indexOf(u8, p.user, "Previous sentence: 一。\nCurrent sentence: 猫だ。\n") != null);
+
+    var q = try yomi.quiz.buildPrompt(alloc, .{ .dialog = "猫だ。", .medium = .novel });
+    defer q.deinit(alloc);
+    try testz.expectEqualStr(q.instructions, yomi.quiz.novel_rules);
+    try testz.expectTrue(std.mem.indexOf(u8, q.user, "Current sentence: 猫だ。") != null);
+
+    var c = try yomi.chat.buildPrompt(alloc, .{ .dialog = "猫だ。", .translation = "A cat.", .question = "why?", .medium = .novel });
+    defer c.deinit(alloc);
+    try testz.expectEqualStr(c.instructions, yomi.chat.novel_rules);
+    try testz.expectTrue(std.mem.indexOf(u8, c.user, "Current sentence: 猫だ。") != null);
+}
+
+pub fn mangaPromptsKeepTheirBubbleWordingTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const ai = yomi.ai;
+    var p = try ai.buildPrompt(alloc, "", .{ .dialog = "猫だ", .title = "Vol1", .page = 2 });
+    defer p.deinit(alloc);
+    try testz.expectEqualStr(p.instructions, ai.app_rules);
+    try testz.expectTrue(std.mem.indexOf(u8, p.user, "Book: Vol1, page 2\nCurrent bubble: 猫だ\n") != null);
+    try testz.expectEqual(ai.Medium.parse("novel"), .novel);
+    try testz.expectEqual(ai.Medium.parse("anything"), .manga);
+}

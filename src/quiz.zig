@@ -44,8 +44,31 @@ pub const app_rules =
     "{\"choices\":[{\"text\":\"...\",\"correct\":true,\"tag\":\"\",\"why\":\"...\"}," ++
     "{\"text\":\"...\",\"correct\":false,\"tag\":\"grammar:...\",\"why\":\"...\"}],\"points\":[\"vocab:...\",\"grammar:...\"]}";
 
+/// `app_rules` for a sentence of a novel: exact text, so no OCR caveat.
+pub const novel_rules =
+    "You write a quick comprehension check for someone reading a Japanese novel, so they can " ++
+    "guess what a sentence means before seeing the answer. You are given one sentence, " ++
+    "sometimes with the sentences before and after it for context.\n\n" ++
+    "Write exactly 4 short English readings of the current sentence: one correct, natural " ++
+    "translation and three wrong ones. Each wrong one must look plausible to a learner and come " ++
+    "from exactly ONE specific misunderstanding of the Japanese: a misread or confused word, a " ++
+    "misparsed conjugation or grammar pattern, the wrong subject or object, the wrong tense, " ++
+    "negation or politeness. Keep all four about the same length and style so the right one " ++
+    "doesn't stand out. Where words are listed as unfamiliar to the reader, prefer " ++
+    "misunderstandings involving them.\n\n" ++
+    "For each choice give `tag`: the misunderstanding it comes from, written as " ++
+    "`vocab:<the word's dictionary form in Japanese>` or `grammar:<short-english-kebab-name>` " ++
+    "(e.g. `grammar:te-shimau`, `grammar:causative-passive`), and an empty string for the " ++
+    "correct choice. Give `why`: one short sentence saying why it is right or what it gets " ++
+    "wrong. Also list in `points` every word and grammar point the sentence tests, in the same " ++
+    "two formats.\n\n" ++
+    "Reply with only this JSON object -- no prose, no markdown, no code fences:\n" ++
+    "{\"choices\":[{\"text\":\"...\",\"correct\":true,\"tag\":\"\",\"why\":\"...\"}," ++
+    "{\"text\":\"...\",\"correct\":false,\"tag\":\"grammar:...\",\"why\":\"...\"}],\"points\":[\"vocab:...\",\"grammar:...\"]}";
+
 pub const PromptInput = struct {
     dialog: []const u8,
+    medium: ai.Medium = .manga,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
     level: learn.Level = .none,
@@ -57,18 +80,23 @@ pub const PromptInput = struct {
 /// The two messages a quiz request carries; send them like any other
 /// `ai.Prompt`.
 pub fn buildPrompt(alloc: std.mem.Allocator, in: PromptInput) !ai.Prompt {
+    const rules = switch (in.medium) {
+        .manga => app_rules,
+        .novel => novel_rules,
+    };
     const instructions = if (in.level != .none)
-        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ app_rules, in.level.label() })
+        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ rules, in.level.label() })
     else
-        try alloc.dupe(u8, app_rules);
+        try alloc.dupe(u8, rules);
     errdefer alloc.free(instructions);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    if (in.previous) |p| try w.print("Previous bubble: {s}\n", .{p});
-    try w.print("Current bubble: {s}\n", .{in.dialog});
-    if (in.next) |n| try w.print("Next bubble: {s}\n", .{n});
+    const unit = in.medium.unit();
+    if (in.previous) |p| try w.print("Previous {s}: {s}\n", .{ unit, p });
+    try w.print("Current {s}: {s}\n", .{ unit, in.dialog });
+    if (in.next) |n| try w.print("Next {s}: {s}\n", .{ unit, n });
     if (in.unfamiliar.len > 0) {
         try w.writeAll("Unfamiliar to the reader:");
         for (in.unfamiliar, 0..) |u, i| try w.print("{s} {s}", .{ if (i == 0) "" else ",", u });
