@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const dict = @import("dict.zig");
+const lang = @import("lang.zig");
 
 // ─── items ───────────────────────────────────────────────────────────
 
@@ -103,6 +104,13 @@ pub const Level = enum {
     n3,
     n2,
     n1,
+    /// CEFR, for German, French and Spanish.
+    a1,
+    a2,
+    b1,
+    b2,
+    c1,
+    c2,
 
     /// The frequency rank (lower = more common) up to which a word counts
     /// as known. Cumulative vocabulary sizes commonly given for each
@@ -116,10 +124,27 @@ pub const Level = enum {
             .n3 => 3750,
             .n2 => 6000,
             .n1 => 10000,
+            // Rough vocabulary sizes per CEFR level; the same caveat.
+            .a1 => 600,
+            .a2 => 1200,
+            .b1 => 2500,
+            .b2 => 5000,
+            .c1 => 9000,
+            .c2 => 15000,
         };
     }
 
-    /// "none", "n5" ... "n1", either case.
+    /// The level system's name, as the AI prompts give it: "JLPT" or
+    /// "CEFR". Empty for `none`.
+    pub fn system(self: Level) []const u8 {
+        return switch (self) {
+            .none => "",
+            .n5, .n4, .n3, .n2, .n1 => "JLPT",
+            .a1, .a2, .b1, .b2, .c1, .c2 => "CEFR",
+        };
+    }
+
+    /// "none", "n5" ... "n1", "a1" ... "c2", either case.
     pub fn parse(text: []const u8) ?Level {
         var buf: [4]u8 = undefined;
         if (text.len > buf.len) return null;
@@ -134,6 +159,21 @@ pub const Level = enum {
             .n3 => "N3",
             .n2 => "N2",
             .n1 => "N1",
+            .a1 => "A1",
+            .a2 => "A2",
+            .b1 => "B1",
+            .b2 => "B2",
+            .c1 => "C1",
+            .c2 => "C2",
+        };
+    }
+
+    /// "The reader is at about JLPT N3." (or CEFR B1), the line the AI
+    /// prompts add after their rules. Empty for `none`. Static.
+    pub fn sentence(self: Level) []const u8 {
+        return switch (self) {
+            .none => "",
+            inline else => |l| comptime "The reader is at about " ++ l.system() ++ " " ++ l.label() ++ ".",
         };
     }
 };
@@ -525,6 +565,22 @@ pub fn scan(
     order: dict.FrequencyOrder,
     text: []const u8,
 ) ![]Token {
+    return scanIn(alloc, d, freq, order, .ja, text);
+}
+
+/// `scan` in `language`. A spaced language's text is looked up a word at
+/// a time (`dict.lookupIn`, without German's reach for a separated
+/// prefix, which would swallow the words in between), so a phrase entry
+/// ("il y a") is one token and anything else is one word.
+pub fn scanIn(
+    alloc: std.mem.Allocator,
+    d: *dict.Dict,
+    freq: ?*dict.Dict,
+    order: dict.FrequencyOrder,
+    language: lang.Language,
+    text: []const u8,
+) ![]Token {
+    if (language.spaced()) return scanWords(alloc, d, freq, order, language, text);
     var out: std.ArrayList(Token) = .empty;
     errdefer {
         for (out.items) |t| t.deinit(alloc);
@@ -556,15 +612,53 @@ pub fn scan(
     return out.toOwnedSlice(alloc);
 }
 
+fn scanWords(
+    alloc: std.mem.Allocator,
+    d: *dict.Dict,
+    freq: ?*dict.Dict,
+    order: dict.FrequencyOrder,
+    language: lang.Language,
+    text: []const u8,
+) ![]Token {
+    var out: std.ArrayList(Token) = .empty;
+    errdefer {
+        for (out.items) |t| t.deinit(alloc);
+        out.deinit(alloc);
+    }
+    var i: usize = 0;
+    while (i < text.len) {
+        const here = lang.decodeAt(text, i);
+        if (!lang.isLatinLetter(here.cp)) {
+            i += here.len;
+            continue;
+        }
+        // The word's own extent, for when nothing matches it.
+        var word_end = i;
+        while (word_end < text.len) {
+            const c = lang.decodeAt(text, word_end);
+            if (!language.isWordChar(c.cp)) break;
+            word_end += c.len;
+        }
+        const m = (try dict.lookupIn(alloc, d, freq, order, language, text[i..], .{ .separable = false })) orelse {
+            i = word_end;
+            continue;
+        };
+        defer m.deinit(alloc);
+        const hit = m.hits[m.groups[0].primary];
+        const len = @max(hit.source_len, 1);
+        const key = try vocabKey(alloc, hit.entry.term);
+        errdefer alloc.free(key);
+        const grammar = try reasonKeys(alloc, hit.reason);
+        errdefer freeKeys(alloc, grammar);
+        try out.append(alloc, .{ .start = i, .len = len, .key = key, .frequency = hit.frequency, .grammar = grammar });
+        i += len;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// Kana, kanji and the long-vowel mark: the characters a word can start
 /// with. Everything else (punctuation, brackets, Latin, digits) is
 /// skipped by `scan`.
 pub fn isJapaneseWordChar(cp: u21) bool {
-    return (cp >= 0x3041 and cp <= 0x309F) // hiragana
-    or (cp >= 0x30A0 and cp <= 0x30FF and cp != 0x30FB) // katakana, not ・
-    or (cp >= 0x3400 and cp <= 0x4DBF) // CJK extension A
-    or (cp >= 0x4E00 and cp <= 0x9FFF) // CJK unified
-    or (cp >= 0xF900 and cp <= 0xFAFF) // compatibility ideographs
-    or (cp >= 0xFF66 and cp <= 0xFF9F) // half-width katakana
-    or cp == 0x3005; // 々
+    return lang.isJapaneseWordChar(cp);
 }

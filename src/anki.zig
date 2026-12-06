@@ -32,6 +32,7 @@
 //! them empty.
 
 const std = @import("std");
+const lang = @import("lang.zig");
 
 /// One piece of card data a note field can be filled from. `anki_fields`
 /// in `read.conf.lua` maps note field names to these by name.
@@ -43,6 +44,10 @@ pub const Source = enum {
     /// Anki's `漢字[かんじ]` syntax, aligned so okurigana stay outside
     /// the brackets (`見張[みは]る`).
     furigana,
+    /// The headword's grammar: a Wiktionary dictionary's grammar line
+    /// ("Haus n (strong, genitive Hauses, plural Häuser)"), or the
+    /// gender, plural or principal parts the AI gave for a selection.
+    grammar,
     /// The whole OCR bubble the word came from.
     sentence,
     /// The bubble split around the looked-up span.
@@ -62,7 +67,7 @@ pub const Source = enum {
     /// The word's audio (`[sound:]`), when a source has one.
     audio,
 
-    pub const all = [_]Source{ .term, .reading, .furigana, .sentence, .cloze_before, .cloze_inside, .cloze_after, .meaning, .ai, .book, .page, .image, .audio };
+    pub const all = [_]Source{ .term, .reading, .furigana, .grammar, .sentence, .cloze_before, .cloze_inside, .cloze_after, .meaning, .ai, .book, .page, .image, .audio };
 
     /// A source by its name as written in `anki_fields` -- the tag name.
     pub fn parse(text: []const u8) ?Source {
@@ -98,6 +103,33 @@ pub const default_fields = [_]FieldMap{
     .{ .field = "Image", .source = .image },
     .{ .field = "Term Audio", .source = .audio },
 };
+
+/// `default_fields` for German, French and Spanish: the same note type,
+/// with the grammar line where the reading would be and no furigana.
+pub const default_fields_spaced = [_]FieldMap{
+    .{ .field = "Term", .source = .term },
+    .{ .field = "Reading", .source = .grammar },
+    .{ .field = "Sentence", .source = .sentence },
+    .{ .field = "Cloze Before", .source = .cloze_before },
+    .{ .field = "Cloze Inside", .source = .cloze_inside },
+    .{ .field = "Cloze After", .source = .cloze_after },
+    .{ .field = "Meaning", .source = .meaning },
+    .{ .field = "Notes", .source = .ai },
+    .{ .field = "Context", .source = .book },
+    .{ .field = "Image", .source = .image },
+    .{ .field = "Term Audio", .source = .audio },
+};
+
+/// The default field mapping for `language`.
+pub fn defaultFields(language: lang.Language) []const FieldMap {
+    return if (language == .ja) &default_fields else &default_fields_spaced;
+}
+
+/// The default `anki_audio_url` for `language`: JapanesePod101 for
+/// Japanese, Wiktionary (`wiktionary_audio`) for the others.
+pub fn defaultAudio(language: lang.Language) []const u8 {
+    return if (language == .ja) jpod_audio_url else wiktionary_audio;
+}
 
 pub const default_url = "http://127.0.0.1:8765";
 pub const default_deck = "Default";
@@ -151,6 +183,11 @@ pub const Note = struct {
     /// The resolved audio URL, or empty when `audio` is `.off`.
     audio_url: []u8,
     audio: AudioState,
+    /// True when `audio_url` is a Wiktionary query (`wiktionary_audio`)
+    /// rather than the clip itself: fetch it, then `pickWiktionaryAudio`.
+    audio_lookup: bool = false,
+    /// See `Source.grammar`.
+    grammar: []u8,
 
     /// A word card is built around one dictionary entry; a sentence card
     /// (from the AI panel with no word picked) around the whole bubble.
@@ -170,7 +207,9 @@ pub const Note = struct {
         book: []const u8 = "",
         page: usize = 0,
         /// `anki_audio_url`; empty (or a sentence card) means no audio.
+        /// `wiktionary_audio` looks the word up on Wiktionary.
         audio_template: []const u8 = "",
+        grammar: []const u8 = "",
     };
 
     /// Copies everything `in` points at.
@@ -198,7 +237,12 @@ pub const Note = struct {
         const after = try dup(alloc, &arena_list, in.sentence[end..]);
         const ai_text = try dup(alloc, &arena_list, in.ai);
         const book = try dup(alloc, &arena_list, in.book);
-        const audio_url: []u8 = if (in.kind == .word and in.audio_template.len > 0 and in.term.len > 0)
+        const grammar = try dup(alloc, &arena_list, in.grammar);
+        const wants_audio = in.kind == .word and in.audio_template.len > 0 and in.term.len > 0;
+        const lookup = wants_audio and std.mem.eql(u8, in.audio_template, wiktionary_audio);
+        const audio_url: []u8 = if (lookup)
+            try wiktionaryQueryUrl(alloc, in.term)
+        else if (wants_audio)
             try audioUrl(alloc, in.audio_template, in.term, in.reading)
         else
             try alloc.alloc(u8, 0);
@@ -229,6 +273,8 @@ pub const Note = struct {
             .page = in.page,
             .audio_url = audio_url,
             .audio = if (audio_url.len > 0) .unknown else .off,
+            .audio_lookup = lookup,
+            .grammar = grammar,
         };
     }
 
@@ -238,7 +284,7 @@ pub const Note = struct {
     }
 
     pub fn deinit(self: *Note, alloc: std.mem.Allocator) void {
-        for ([_][]u8{ self.term, self.reading, self.sentence, self.cloze_before, self.cloze_inside, self.cloze_after, self.ai, self.book, self.audio_url }) |s| alloc.free(s);
+        for ([_][]u8{ self.term, self.reading, self.sentence, self.cloze_before, self.cloze_inside, self.cloze_after, self.ai, self.book, self.audio_url, self.grammar }) |s| alloc.free(s);
         for (self.glossary) |g| alloc.free(g);
         alloc.free(self.glossary);
         self.setImage(alloc, null);
@@ -268,6 +314,7 @@ pub fn fieldValue(alloc: std.mem.Allocator, note: *const Note, source: Source) !
             defer alloc.free(f);
             try writeHtml(w, f);
         },
+        .grammar => if (note.kind == .word) try writeHtml(w, note.grammar),
         .sentence => try writeHtml(w, note.sentence),
         .cloze_before => try writeHtml(w, note.cloze_before),
         .cloze_inside => try writeHtml(w, note.cloze_inside),
@@ -320,6 +367,7 @@ pub fn previewValue(alloc: std.mem.Allocator, note: *const Note, source: Source)
         .page => if (note.page > 0) std.fmt.allocPrint(alloc, "{d}", .{note.page}) else alloc.dupe(u8, ""),
         .term => oneLine(alloc, try alloc.dupe(u8, note.term)),
         .reading => alloc.dupe(u8, note.reading),
+        .grammar => if (note.kind == .word) oneLine(alloc, try alloc.dupe(u8, note.grammar)) else alloc.dupe(u8, ""),
         .sentence => oneLine(alloc, try alloc.dupe(u8, note.sentence)),
         .cloze_before => alloc.dupe(u8, note.cloze_before),
         .cloze_inside => alloc.dupe(u8, note.cloze_inside),
@@ -512,6 +560,109 @@ fn percentEncode(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []cons
             try out.appendSlice(alloc, &.{ '%', hex[c >> 4], hex[c & 0xF] });
         }
     }
+}
+
+/// The `anki_audio_url` that means "find a recording on Wiktionary":
+/// the word's English Wiktionary page lists the audio files it uses,
+/// which come from Wikimedia Commons -- Wiktionary's own recordings
+/// ("De-Haus.ogg") and Lingua Libre's ("LL-Q188 (deu)-Speaker-Haus.wav").
+/// Two requests: `wiktionaryQueryUrl`, then the file `pickWiktionaryAudio`
+/// chooses from its answer.
+pub const wiktionary_audio = "wiktionary";
+
+/// The MediaWiki API query listing the files on `term`'s English
+/// Wiktionary page.
+pub fn wiktionaryQueryUrl(alloc: std.mem.Allocator, term: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "https://en.wiktionary.org/w/api.php?action=query&format=json&formatversion=2&redirects=1&prop=images&imlimit=500&titles=");
+    try percentEncode(alloc, &out, term);
+    return out.toOwnedSlice(alloc);
+}
+
+/// How Commons names a language's recordings: Wiktionary's own prefix
+/// ("De-", with regional ones like "De-at-") and Lingua Libre's, which
+/// carries the language's Wikidata item and ISO 639-3 code.
+fn audioPrefixes(language: lang.Language) [2][]const u8 {
+    return switch (language) {
+        .ja => .{ "Ja-", "LL-Q5287 (jpn)" },
+        .de => .{ "De-", "LL-Q188 (deu)" },
+        .fr => .{ "Fr-", "LL-Q150 (fra)" },
+        .es => .{ "Es-", "LL-Q1321 (spa)" },
+    };
+}
+
+/// The recording of `term` in `language` to download, picked from a
+/// `wiktionaryQueryUrl` answer: the direct Commons URL, or null when the
+/// page has none in that language. A page lists every file it uses,
+/// other languages' and other words' (an inflection table's) included,
+/// so a file must carry the language's prefix, and one named for `term`
+/// itself is preferred -- Wiktionary's own over Lingua Libre's, and a
+/// standard one over a regional one. Owned.
+pub fn pickWiktionaryAudio(alloc: std.mem.Allocator, language: lang.Language, term: []const u8, body: []const u8) !?[]u8 {
+    const Wire = struct {
+        query: ?struct {
+            pages: []const struct {
+                images: []const struct { title: []const u8 = "" } = &.{},
+            } = &.{},
+        } = null,
+    };
+    const parsed = std.json.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const query = parsed.value.query orelse return null;
+    const prefixes = audioPrefixes(language);
+
+    var best: ?[]const u8 = null;
+    var best_score: u8 = 0;
+    for (query.pages) |page| for (page.images) |img| {
+        const name = if (std.mem.startsWith(u8, img.title, "File:")) img.title["File:".len..] else img.title;
+        if (!isAudioName(name)) continue;
+        const wiktionary = std.mem.startsWith(u8, name, prefixes[0]);
+        const lingua_libre = std.mem.startsWith(u8, name, prefixes[1]);
+        if (!wiktionary and !lingua_libre) continue;
+        const stem = name[0 .. name.len - std.fs.path.extension(name).len];
+        // Named for the word: the part after the last '-' is the word
+        // ("De-Haus", "LL-Q188 (deu)-Speaker-Haus", "Fr-Paris--homme").
+        const last = if (std.mem.lastIndexOfScalar(u8, stem, '-')) |i| stem[i + 1 ..] else stem;
+        const named = std.ascii.eqlIgnoreCase(last, term) or std.mem.eql(u8, last, term);
+        const regional = wiktionary and std.mem.indexOfScalar(u8, stem[prefixes[0].len..], '-') != null;
+        var score: u8 = 1;
+        if (named) score += 8;
+        if (wiktionary) score += 2;
+        if (!regional) score += 1;
+        if (score > best_score) {
+            best_score = score;
+            best = name;
+        }
+    };
+    const name = best orelse return null;
+    return try commonsFileUrl(alloc, name);
+}
+
+fn isAudioName(name: []const u8) bool {
+    const ext = std.fs.path.extension(name);
+    for ([_][]const u8{ ".ogg", ".oga", ".wav", ".mp3", ".flac", ".opus" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    }
+    return false;
+}
+
+/// The direct upload.wikimedia.org URL of Commons file `name` ("De-Haus.ogg"):
+/// spaces become underscores, and the two directory levels are the first
+/// one and two hex digits of that name's MD5.
+pub fn commonsFileUrl(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    const underscored = try alloc.dupe(u8, name);
+    defer alloc.free(underscored);
+    std.mem.replaceScalar(u8, underscored, ' ', '_');
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(underscored, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "https://upload.wikimedia.org/wikipedia/commons/{c}/{c}{c}/", .{ hex[0], hex[0], hex[1] });
+    try percentEncode(alloc, &out, underscored);
+    return out.toOwnedSlice(alloc);
 }
 
 /// Whether `url` is JapanesePod101's, whose "have we got a clip" answer

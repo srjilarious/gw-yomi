@@ -11,6 +11,11 @@
 //! model, the study-mode quiz and the follow-up chat built on top of
 //! them.
 //!
+//! Japanese was the only language at first; German, French and Spanish
+//! came later (`lang`, `latin`), read with the Wiktionary dictionaries.
+//! Every API that grew a language parameter still does Japanese without
+//! one.
+//!
 //! Each module's doc comment explains its own design; most were written
 //! as part of gw-read and still mention its UI as the caller they were
 //! shaped around.
@@ -32,4 +37,6 @@ pub const define = @import("define.zig");
 pub const xml = @import("xml.zig");
 pub const epub = @import("epub.zig");
 pub const sentences = @import("sentences.zig");
+pub const lang = @import("lang.zig");
+pub const latin = @import("latin.zig");
 

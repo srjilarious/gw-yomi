@@ -158,6 +158,17 @@ pub const default_style =
     "Translate this for an intermediate (around JLPT N3) Japanese learner. " ++
     "Keep the explanations brief.";
 
+/// `default_style` for `language`: the same, at CEFR B1 for the others.
+pub fn defaultStyle(language: Language) []const u8 {
+    return switch (language) {
+        .ja => default_style,
+        inline else => |l| comptime "Translate this for an intermediate (around CEFR B1) " ++ l.name() ++
+            " learner. Keep the explanations brief.",
+    };
+}
+
+pub const Language = @import("lang.zig").Language;
+
 /// The fixed half of the instructions, before the user's style. This is
 /// the response contract: the answer is drawn into a small character-cell
 /// panel, so anything but short plain text reads badly.
@@ -202,9 +213,47 @@ pub const novel_rules =
     "Answer in short plain text: no markdown tables, headings, bold or bullet symbols, and no " ++
     "romanization unless asked.";
 
+/// The instructions' fixed half for `language` and `medium`: `app_rules`
+/// and `novel_rules` for Japanese, word for word, and the same contract
+/// naming the language for the others (with no word about romanization,
+/// which they don't need). Static.
+pub fn rulesFor(language: Language, medium: Medium) []const u8 {
+    return switch (language) {
+        .ja => switch (medium) {
+            .manga => app_rules,
+            .novel => novel_rules,
+        },
+        inline else => |l| switch (medium) {
+            .manga => comptime spacedRules(l, .manga),
+            .novel => comptime spacedRules(l, .novel),
+        },
+    };
+}
+
+fn spacedRules(comptime l: Language, comptime medium: Medium) []const u8 {
+    const name = l.name();
+    return switch (medium) {
+        .manga => "You help someone read a " ++ name ++ " comic. You are given the OCR text of one speech bubble, " ++
+            "sometimes with the bubbles before and after it for context. " ++
+            "Give a natural English translation of the current bubble first, then brief notes on any " ++
+            "words or grammar a learner might miss. If a highlighted word is given, explain it in this " ++
+            "context. The text comes from OCR and may contain recognition errors; if something looks " ++
+            "garbled, say what it most likely says. " ++
+            "Answer in short plain text: no markdown tables, headings, bold or bullet symbols.",
+        .novel => "You help someone read a " ++ name ++ " novel. You are given one sentence, sometimes with the " ++
+            "sentences before and after it for context. " ++
+            "Give a natural English translation of the current sentence first, then brief notes on any " ++
+            "words or grammar a learner might miss. If a highlighted word is given, explain it in this " ++
+            "context. " ++
+            "Answer in short plain text: no markdown tables, headings, bold or bullet symbols.",
+    };
+}
+
 pub const PromptInput = struct {
     dialog: []const u8,
     medium: Medium = .manga,
+    /// The book's language: which language the instructions name.
+    language: Language = .ja,
     highlight: ?[]const u8 = null,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
@@ -244,10 +293,7 @@ pub const Prompt = struct {
 /// Builds the two messages a request carries. Every piece is labelled
 /// so the model can tell the bubble it is asked about from its context.
 pub fn buildPrompt(alloc: std.mem.Allocator, style: []const u8, in: PromptInput) !Prompt {
-    const rules = switch (in.medium) {
-        .manga => app_rules,
-        .novel => novel_rules,
-    };
+    const rules = rulesFor(in.language, in.medium);
     const instructions = if (style.len > 0)
         try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ rules, style })
     else

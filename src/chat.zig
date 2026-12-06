@@ -37,6 +37,16 @@ pub const Category = enum {
     keigo,
     vocabulary,
     kanji,
+    // German, French and Spanish (`rulesFor` lists each one's own).
+    case,
+    gender,
+    agreement,
+    tense,
+    mood,
+    word_order,
+    pronoun,
+    preposition,
+    separable_verb,
     other,
 
     /// The snake_case name, or a kebab/space spelling of it, any case.
@@ -102,9 +112,64 @@ pub const Turn = struct {
     points: []const Point = &.{},
 };
 
+/// The response contract for `language` and `medium`: `app_rules` and
+/// `novel_rules` for Japanese, word for word; for the others the same
+/// contract with that language's grammar categories and examples. Static.
+pub fn rulesFor(language: ai.Language, medium: ai.Medium) []const u8 {
+    return switch (language) {
+        .ja => switch (medium) {
+            .manga => app_rules,
+            .novel => novel_rules,
+        },
+        inline else => |l| switch (medium) {
+            .manga => comptime spacedRules(l, .manga),
+            .novel => comptime spacedRules(l, .novel),
+        },
+    };
+}
+
+fn spacedRules(comptime l: ai.Language, comptime medium: ai.Medium) []const u8 {
+    const name = l.name();
+    const intro = switch (medium) {
+        .manga => "You are helping someone reading a " ++ name ++ " comic understand one speech bubble. You are " ++
+            "given the OCR text of the bubble (sometimes with the bubbles around it), the translation " ++
+            "and notes they were already shown, and any earlier questions in this conversation. Answer " ++
+            "their new question clearly and briefly, in plain text: no markdown tables, headings, bold or " ++
+            "bullet symbols. The text comes from OCR and may contain recognition errors.\n\n",
+        .novel => "You are helping someone reading a " ++ name ++ " novel understand one sentence. You are " ++
+            "given the sentence (sometimes with the sentences around it), the translation and notes " ++
+            "they were already shown, and any earlier questions in this conversation. Answer " ++
+            "their new question clearly and briefly, in plain text: no markdown tables, headings, bold or " ++
+            "bullet symbols.\n\n",
+    };
+    const examples = switch (l) {
+        .de => "`grammar:dative-case`, `grammar:konjunktiv-ii`",
+        .fr => "`grammar:subjonctif`, `grammar:passe-compose`",
+        .es => "`grammar:subjuntivo`, `grammar:ser-vs-estar`",
+        .ja => unreachable,
+    };
+    const categories = switch (l) {
+        .de => "conjugation, case, gender, word_order, separable_verb, preposition, mood, expression, vocabulary, other",
+        .fr => "conjugation, tense, mood, agreement, pronoun, preposition, expression, vocabulary, other",
+        .es => "conjugation, tense, mood, pronoun, preposition, agreement, expression, vocabulary, other",
+        .ja => unreachable,
+    };
+    return intro ++
+        "Also list in `points` every " ++ name ++ " word or grammar point your answer explains, so the " ++
+        "reader can study it later. Give each one:\n" ++
+        "- `item`: `vocab:<the word's dictionary form in " ++ name ++ ">` or " ++
+        "`grammar:<short-english-kebab-name>` (e.g. " ++ examples ++ ")\n" ++
+        "- `category`: one of " ++ categories ++ "\n" ++
+        "- `note`: one short sentence saying what it means or does here.\n" ++
+        "Leave `points` empty if the answer explains nothing " ++ name ++ ".\n\n" ++
+        "Reply with only this JSON object -- no prose around it, no code fences:\n" ++
+        "{\"answer\":\"...\",\"points\":[{\"item\":\"grammar:...\",\"category\":\"conjugation\",\"note\":\"...\"}]}";
+}
+
 pub const PromptInput = struct {
     dialog: []const u8,
     medium: ai.Medium = .manga,
+    language: ai.Language = .ja,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
     /// The translation the reader is asking about, as it was shown.
@@ -118,12 +183,9 @@ pub const PromptInput = struct {
 /// The two messages for the next question; send them like any other
 /// `ai.Prompt`.
 pub fn buildPrompt(alloc: std.mem.Allocator, in: PromptInput) !ai.Prompt {
-    const rules = switch (in.medium) {
-        .manga => app_rules,
-        .novel => novel_rules,
-    };
+    const rules = rulesFor(in.language, in.medium);
     const instructions = if (in.level != .none)
-        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ rules, in.level.label() })
+        try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ rules, in.level.sentence() })
     else
         try alloc.dupe(u8, rules);
     errdefer alloc.free(instructions);

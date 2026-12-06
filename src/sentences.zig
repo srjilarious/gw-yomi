@@ -24,8 +24,21 @@
 //!   `「行こう」「うん」` is two;
 //! - leading and trailing whitespace (including U+3000, the indent of
 //!   most Japanese paragraphs) is left out of the span.
+//!
+//! **The rules, for German, French and Spanish** (`splitIn`): quotes
+//! aren't tracked at all -- German opens with „ and closes with “, which
+//! is the English opener, and ’ is as often an apostrophe as a quote --
+//! so a sentence ends after `.!?…` (and any run of them, plus closing
+//! quotes and brackets), but only when what comes next starts a
+//! sentence: an upper-case letter or a digit, possibly behind spaces,
+//! opening quotes, a dash or Spanish's ¿¡, or the end of the paragraph.
+//! That keeps « Quoi ? » dit-il and "z. B. das" whole. A full stop after
+//! a known abbreviation ("Dr.", "Mme.", "Sra.") or a single letter (an
+//! initial) never ends one, and in German neither does one after a
+//! number, which is how ordinals are written ("am 3. Mai").
 
 const std = @import("std");
+const lang = @import("lang.zig");
 
 pub const Sentence = struct {
     /// Index of the paragraph it's in.
@@ -69,6 +82,11 @@ fn isSpace(cp: u21) bool {
 
 /// Every sentence of `blocks`, in order. Owned by `alloc`.
 pub fn split(alloc: std.mem.Allocator, blocks: []const []const u8) ![]Sentence {
+    return splitIn(alloc, .ja, blocks);
+}
+
+/// `split` for `language`. See the module doc comment for each one's rules.
+pub fn splitIn(alloc: std.mem.Allocator, language: lang.Language, blocks: []const []const u8) ![]Sentence {
     var out: std.ArrayList(Sentence) = .empty;
     errdefer out.deinit(alloc);
     var cps: std.ArrayList(u21) = .empty;
@@ -79,7 +97,11 @@ pub fn split(alloc: std.mem.Allocator, blocks: []const []const u8) ![]Sentence {
         var view = std.unicode.Utf8View.init(para) catch std.unicode.Utf8View.initUnchecked(para);
         var it = view.iterator();
         while (it.nextCodepoint()) |cp| try cps.append(alloc, cp);
-        try splitBlock(alloc, &out, @intCast(b), cps.items);
+        if (language.spaced()) {
+            try splitSpacedBlock(alloc, &out, language, @intCast(b), cps.items);
+        } else {
+            try splitBlock(alloc, &out, @intCast(b), cps.items);
+        }
     }
     return out.toOwnedSlice(alloc);
 }
@@ -117,6 +139,103 @@ fn splitBlock(alloc: std.mem.Allocator, out: *std.ArrayList(Sentence), block: u3
         i += 1;
     }
     try emit(alloc, out, block, cps, start, cps.len);
+}
+
+fn isSpacedTerminator(cp: u21) bool {
+    return switch (cp) {
+        '.', '!', '?', 0x2026, 0x203C, 0x2047, 0x2048, 0x2049 => true,
+        else => false,
+    };
+}
+
+/// What may follow a terminator inside its sentence: closing quotes and
+/// brackets, and the spaces French puts before them.
+fn isSpacedCloser(cp: u21) bool {
+    return switch (cp) {
+        ')', ']', '}', '"', '\'', 0xBB, 0xAB, 0x201C, 0x201D, 0x2018, 0x2019, 0x203A, 0x2039 => true,
+        else => false,
+    };
+}
+
+/// What may come between a sentence's end and the next one's first
+/// letter: spaces, opening quotes and brackets, dashes, ¿ and ¡.
+fn isSpacedLeadIn(cp: u21) bool {
+    return switch (cp) {
+        ' ', '\t', '\n', '\r', 0xA0, 0x202F, 0x2009 => true,
+        '(', '[', '"', '\'', 0xAB, 0xBB, 0x201E, 0x201A, 0x201C, 0x2018, 0x2039, 0x203A => true,
+        '-', 0x2013, 0x2014, 0x2015 => true,
+        0xBF, 0xA1 => true,
+        else => false,
+    };
+}
+
+/// Abbreviations whose full stop doesn't end a sentence, lower case and
+/// without the stop. Single upper-case letters (initials) are caught
+/// separately. Words that end sentences as often as they abbreviate
+/// ("etc.", "usw.") aren't here: a capital after them still splits.
+fn abbreviations(language: lang.Language) []const []const u8 {
+    return switch (language) {
+        .de => &.{ "dr", "prof", "hr", "fr", "frl", "st", "nr", "bzw", "vgl", "ca", "evtl", "ggf", "inkl", "z", "jh", "jhd", "str", "abs", "bd", "hg", "hrsg", "s", "u", "o", "d", "v" },
+        .fr => &.{ "m", "mm", "mme", "mmes", "mlle", "mlles", "me", "mgr", "pr", "dr", "cf", "env", "p", "vol", "chap", "st", "ste" },
+        .es => &.{ "sr", "sra", "sres", "sras", "srta", "srtas", "ud", "uds", "vd", "vds", "dña", "dr", "dra", "lic", "ing", "pág", "núm", "aprox", "av", "avda", "cía", "sto", "sta" },
+        .ja => &.{},
+    };
+}
+
+fn splitSpacedBlock(alloc: std.mem.Allocator, out: *std.ArrayList(Sentence), language: lang.Language, block: u32, cps: []const u21) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < cps.len) {
+        if (!isSpacedTerminator(cps[i])) {
+            i += 1;
+            continue;
+        }
+        const stop = i;
+        var end = i + 1;
+        while (end < cps.len and isSpacedTerminator(cps[end])) end += 1;
+        while (end < cps.len and (isSpacedCloser(cps[end]) or (cps[end] == 0x202F or cps[end] == 0xA0) and end + 1 < cps.len and isSpacedCloser(cps[end + 1]))) end += 1;
+        i = end;
+        if (cps[stop] == '.' and end == stop + 1 and !endsSentenceAfterStop(language, cps, start, stop)) continue;
+        if (!startsSentence(cps, end)) continue;
+        try emit(alloc, out, block, cps, start, end);
+        start = end;
+    }
+    try emit(alloc, out, block, cps, start, cps.len);
+}
+
+/// Whether what follows `from` starts a new sentence: the end of the
+/// paragraph, or an upper-case letter or digit behind any lead-in.
+fn startsSentence(cps: []const u21, from: usize) bool {
+    var j = from;
+    while (j < cps.len and isSpacedLeadIn(cps[j])) j += 1;
+    if (j >= cps.len) return true;
+    if (j == from) return false; // "3.5", "etc.)." : nothing between
+    const cp = cps[j];
+    if (cp >= '0' and cp <= '9') return true;
+    return lang.isLatinLetter(cp) and lang.foldCase(cp) != cp;
+}
+
+/// Whether the full stop at `stop` can end a sentence, judging by the
+/// word before it: not after an abbreviation, an initial, or (German) a
+/// number.
+fn endsSentenceAfterStop(language: lang.Language, cps: []const u21, start: usize, stop: usize) bool {
+    var w = stop;
+    while (w > start and (lang.isLatinLetter(cps[w - 1]) or (cps[w - 1] >= '0' and cps[w - 1] <= '9'))) w -= 1;
+    const word = cps[w..stop];
+    if (word.len == 0) return true;
+    if (word.len == 1 and lang.isLatinLetter(word[0]) and lang.foldCase(word[0]) != word[0]) return false; // "J. R."
+    var digits = true;
+    for (word) |cp| digits = digits and cp >= '0' and cp <= '9';
+    if (digits) return language != .de;
+    if (word.len > 8) return true;
+    var buf: [32]u8 = undefined;
+    var n: usize = 0;
+    for (word) |cp| {
+        const len = std.unicode.utf8Encode(lang.foldCase(cp), buf[n..]) catch return true;
+        n += len;
+    }
+    for (abbreviations(language)) |a| if (std.mem.eql(u8, a, buf[0..n])) return false;
+    return true;
 }
 
 /// After a closer at `i` brought the depth to zero: does the sentence end

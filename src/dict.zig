@@ -165,6 +165,10 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const kana = @import("kana.zig");
+const lang = @import("lang.zig");
+const latin = @import("latin.zig");
+const latin_rules = @import("latin_rules.zig");
+pub const Language = lang.Language;
 
 /// One tag on a headword or a sense, as a badge: `label` is what to show,
 /// `category` what kind of tag it is. A headword tag's category is its
@@ -247,11 +251,25 @@ pub const Entry = struct {
     /// The dictionary's own ranking score for the row (field 4 of a term
     /// bank row); higher ranks first between otherwise equal hits.
     score: i64 = 0,
+    /// The grammar line a Wiktionary dictionary gives the headword
+    /// ("Haus n (strong, genitive Hauses, plural Häuser)"), else empty.
+    headline: []const u8 = "",
+    /// What this row is an inflected form of, when it is one (see
+    /// `parseRedirect`). `lookup` follows these to the lemma rather than
+    /// showing the row, so an `Entry` a lookup returns has none.
+    redirects: []const Redirect = &.{},
 
     pub fn deinit(self: Entry, alloc: std.mem.Allocator) void {
         alloc.free(self.term);
         alloc.free(self.reading);
         alloc.free(self.rules);
+        alloc.free(self.headline);
+        for (self.redirects) |rd| {
+            alloc.free(rd.lemma);
+            alloc.free(rd.reason);
+            alloc.free(rd.extra);
+        }
+        alloc.free(self.redirects);
         for (self.glossary) |g| alloc.free(g);
         alloc.free(self.glossary);
         for (self.sense_tags) |st| freeTags(alloc, st);
@@ -453,6 +471,15 @@ pub const Condition = enum {
     nasai,
     /// -ゃ, the conditional contraction (〜なきゃ).
     ya,
+
+    // The spaced languages' dictionary forms, from the Wiktionary
+    // dictionaries' `rules` column (`conditionsForRulesIn`): verb, noun,
+    // adjective, adverb. Shared by German, French and Spanish, whose
+    // rules never meet each other's.
+    pos_v,
+    pos_n,
+    pos_adj,
+    pos_adv,
 };
 
 /// A set of `Condition`s -- what a form *could* be. A rule applies to a
@@ -483,6 +510,10 @@ pub const cond = struct {
     pub const n: Conditions = .initOne(.n);
     pub const nasai: Conditions = .initOne(.nasai);
     pub const ya: Conditions = .initOne(.ya);
+    pub const pos_v: Conditions = .initOne(.pos_v);
+    pub const pos_n: Conditions = .initOne(.pos_n);
+    pub const pos_adj: Conditions = .initOne(.pos_adj);
+    pub const pos_adv: Conditions = .initOne(.pos_adv);
 
     // Yomitan's umbrella classes: each is the union of its subconditions.
     pub const v1: Conditions = .initMany(&.{ .v1d, .v1p });
@@ -512,6 +543,26 @@ pub fn conditionsMatch(current: Conditions, next: Conditions) bool {
 /// empty `rules` column (every noun and na-adjective), maps to nothing, so
 /// such a row is a final match only for a form whose conditions are empty:
 /// the text as written, or a copula row's output.
+pub fn conditionsForRulesIn(language: Language, rules: []const u8) Conditions {
+    if (language == .ja) return conditionsForRules(rules);
+    var out: Conditions = .empty;
+    var it = std.mem.tokenizeScalar(u8, rules, ' ');
+    while (it.next()) |tag| {
+        if (std.mem.eql(u8, tag, "v")) {
+            out.insert(.pos_v);
+        } else if (std.mem.eql(u8, tag, "n") or std.mem.eql(u8, tag, "ns") or std.mem.eql(u8, tag, "np")) {
+            out.insert(.pos_n);
+        } else if (std.mem.eql(u8, tag, "adj")) {
+            out.insert(.pos_adj);
+        } else if (std.mem.eql(u8, tag, "adv")) {
+            out.insert(.pos_adv);
+        }
+    }
+    return out;
+}
+
+/// The Japanese `conditionsForRulesIn`, which is all a dictionary's
+/// `rules` column meant before there were other languages.
 pub fn conditionsForRules(rules: []const u8) Conditions {
     var out: Conditions = .empty;
     var it = std.mem.tokenizeScalar(u8, rules, ' ');
@@ -565,8 +616,17 @@ pub fn conditionsForRules(rules: []const u8) Conditions {
 ///   -> 綺麗 has no class to check), and it is the most permissive setting
 ///   in the table.
 pub const DeinflectRule = struct {
+    /// The suffix to strip and what replaces it. The names are from when
+    /// every rule was a Japanese one; a German or French rule's are just
+    /// letters.
     kana_in: []const u8,
     kana_out: []const u8,
+    /// A prefix to strip as well, and what replaces it: German's ge-...-t
+    /// participle strips both ends at once (gemacht -> machen), and its
+    /// zu-infinitive only a prefix (anzufangen -> anfangen). Empty for
+    /// every Japanese rule.
+    prefix_in: []const u8 = "",
+    prefix_out: []const u8 = "",
     conditions_in: Conditions,
     conditions_out: Conditions,
     /// Shown next to a deinflected match so it doesn't read as a typo of
@@ -1265,6 +1325,17 @@ pub const deinflect_rules = [_]DeinflectRule{
     .{ .kana_in = "れる", .kana_out = "る", .conditions_in = cond.v1, .conditions_out = cond.v5d, .reason = "potential" },
 };
 
+/// The deinflection rules for `language`: `deinflect_rules` for Japanese,
+/// `latin_rules`' tables for the others.
+pub fn rulesFor(language: Language) []const DeinflectRule {
+    return switch (language) {
+        .ja => &deinflect_rules,
+        .de => &latin_rules.german,
+        .fr => &latin_rules.french,
+        .es => &latin_rules.spanish,
+    };
+}
+
 /// A runaway guard, **not** a grammar limit: the most rules `Search.collect`
 /// will chain before it stops expanding a form.
 ///
@@ -1446,30 +1517,75 @@ pub fn lookup(
     order: FrequencyOrder,
     text: []const u8,
 ) !?Match {
+    return lookupIn(alloc, dict, freq, order, .ja, text, .{});
+}
+
+/// How many words a lookup in a spaced language considers: enough for
+/// the longest phrase entries readers meet ("il y a", "sin embargo",
+/// "nach und nach").
+pub const max_scan_words: usize = 6;
+
+pub const LookupOptions = struct {
+    /// German: also look for the verb's separated prefix at the end of
+    /// the clause ("fängt ... an" is anfangen). `learn.scan` turns it
+    /// off, since a match that reaches across the clause would skip the
+    /// words in between.
+    separable: bool = true,
+};
+
+/// `lookup` in `language`. Japanese is exactly `lookup`. A spaced
+/// language scans whole words instead of codepoints -- `text` should
+/// start at the beginning of a word (`lang.wordStart`) -- tries
+/// `latin.variants` instead of `kana.variants`, and deinflects through
+/// `rulesFor(language)` and the dictionary's own form rows
+/// (`parseRedirect`).
+pub fn lookupIn(
+    alloc: std.mem.Allocator,
+    dict: *Dict,
+    freq: ?*Dict,
+    order: FrequencyOrder,
+    language: Language,
+    text: []const u8,
+    options: LookupOptions,
+) !?Match {
     // Every query result, variant string and chain lives here until the
     // winners are copied out into `alloc` at the end.
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
-    var search: Search = .{ .scratch = arena.allocator(), .dict = dict };
+    var search: Search = .{ .scratch = arena.allocator(), .dict = dict, .language = language };
 
-    var bounds: [max_scan_codepoints + 1]usize = undefined;
-    var n_bounds: usize = 0;
-    var i: usize = 0;
-    while (n_bounds <= max_scan_codepoints and i <= text.len) {
-        bounds[n_bounds] = i;
-        n_bounds += 1;
-        if (i >= text.len) break;
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        i += @min(len, text.len - i);
-    }
+    if (language.spaced()) {
+        const ends = try latin.wordEnds(search.scratch, language, text, max_scan_words);
+        var li = ends.len;
+        while (li > 0) {
+            li -= 1;
+            search.source_len = ends[li];
+            for (try latin.variants(search.scratch, language, text[0..ends[li]])) |v| {
+                search.variant_steps = v.steps;
+                try search.collect(v.text);
+            }
+        }
+        if (language == .de and options.separable and ends.len > 0) try search.separatedPrefix(text, ends[0]);
+    } else {
+        var bounds: [max_scan_codepoints + 1]usize = undefined;
+        var n_bounds: usize = 0;
+        var i: usize = 0;
+        while (n_bounds <= max_scan_codepoints and i <= text.len) {
+            bounds[n_bounds] = i;
+            n_bounds += 1;
+            if (i >= text.len) break;
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+            i += @min(len, text.len - i);
+        }
 
-    var li = n_bounds;
-    while (li > 1) {
-        li -= 1;
-        search.source_len = bounds[li];
-        for (try kana.variants(search.scratch, text[0..bounds[li]])) |v| {
-            search.variant_steps = v.steps;
-            try search.collect(v.text);
+        var li = n_bounds;
+        while (li > 1) {
+            li -= 1;
+            search.source_len = bounds[li];
+            for (try kana.variants(search.scratch, text[0..bounds[li]])) |v| {
+                search.variant_steps = v.steps;
+                try search.collect(v.text);
+            }
         }
     }
 
@@ -1594,6 +1710,7 @@ fn rankBefore(order: FrequencyOrder, a: Candidate, b: Candidate) bool {
 const Search = struct {
     scratch: std.mem.Allocator,
     dict: *Dict,
+    language: Language = .ja,
     /// The prefix length and variant currently being searched.
     source_len: usize = 0,
     variant_steps: u8 = 0,
@@ -1640,7 +1757,22 @@ const Search = struct {
             const form = queue.items[qi];
 
             for (try self.query(form.text)) |row| {
-                if (!conditionsMatch(form.conditions, conditionsForRules(row.rules))) continue;
+                const row_conditions = conditionsForRulesIn(self.language, row.rules);
+                if (!conditionsMatch(form.conditions, row_conditions)) continue;
+                // A form row (Häuser -> Haus) is a step towards the lemma,
+                // not an answer: follow it, in the row's part of speech,
+                // so Häuser reaches the noun Haus and not the name.
+                if (row.redirects.len > 0) {
+                    if (form.chain.len < max_chain_rules) for (row.redirects) |rd| {
+                        const gop = try visited.getOrPut(self.scratch, .{ .text = rd.lemma, .conditions = row_conditions });
+                        if (gop.found_existing) continue;
+                        const next_chain = try self.scratch.alloc([]const u8, form.chain.len + 1);
+                        @memcpy(next_chain[0..form.chain.len], form.chain);
+                        next_chain[form.chain.len] = if (rd.reason.len > 0) rd.reason else "inflected form";
+                        try queue.append(self.scratch, .{ .text = rd.lemma, .conditions = row_conditions, .chain = next_chain });
+                    };
+                    if (row.glossary.len == 0) continue;
+                }
                 try self.offer(.{
                     .entry = row,
                     .source_len = self.source_len,
@@ -1651,11 +1783,16 @@ const Search = struct {
             }
             if (form.chain.len == max_chain_rules) continue;
 
-            for (deinflect_rules) |rule| {
+            for (rulesFor(self.language)) |rule| {
                 if (!conditionsMatch(form.conditions, rule.conditions_in)) continue;
                 if (!std.mem.endsWith(u8, form.text, rule.kana_in)) continue;
-                const stem = form.text[0 .. form.text.len - rule.kana_in.len];
-                const next = try std.mem.concat(self.scratch, u8, &.{ stem, rule.kana_out });
+                if (!std.mem.startsWith(u8, form.text, rule.prefix_in)) continue;
+                // A rule stripping both ends must leave something between
+                // them. (A suffix rule may take the whole form: した is
+                // する's past with nothing before it.)
+                if (rule.prefix_in.len > 0 and rule.prefix_in.len + rule.kana_in.len >= form.text.len) continue;
+                const stem = form.text[rule.prefix_in.len .. form.text.len - rule.kana_in.len];
+                const next = try std.mem.concat(self.scratch, u8, &.{ rule.prefix_out, stem, rule.kana_out });
                 // The copula rows have an empty `kana_out`, so a form that
                 // is nothing but the ending ("だった" on its own)
                 // deinflects to nothing. Querying "" finds no rows and no
@@ -1676,7 +1813,75 @@ const Search = struct {
         const gop = try self.best.getOrPut(self.scratch, c.entry.id);
         if (!gop.found_existing or c.betterRouteThan(gop.value_ptr.*)) gop.value_ptr.* = c;
     }
+
+    /// German's separated prefix: when the clause the first word of
+    /// `text` (ending at `word_end`) starts ends with a separable prefix
+    /// ("Er fängt morgen an"), every verb the word was found as is tried
+    /// with the prefix in front (fangen -> anfangen). A hit covers the
+    /// text through the prefix, so it outranks the bare verb by the
+    /// longest-source rule, the way Yomitan's own rule for it does.
+    fn separatedPrefix(self: *Search, text: []const u8, word_end: usize) !void {
+        const particle = clauseLastWord(text, word_end) orelse return;
+        var lower_buf: [32]u8 = undefined;
+        if (particle.end - particle.start > lower_buf.len) return;
+        const word = std.ascii.lowerString(&lower_buf, text[particle.start..particle.end]);
+        const prefix = for (latin_rules.german_separable_prefixes) |p| {
+            if (std.mem.eql(u8, p, word)) break p;
+        } else return;
+
+        // A snapshot: offering below adds to `best`.
+        const found = try self.scratch.dupe(Candidate, self.best.values());
+        for (found) |c| {
+            if (c.source_len != word_end) continue;
+            if (!conditionsForRulesIn(.de, c.entry.rules).contains(.pos_v)) continue;
+            const compound = try std.mem.concat(self.scratch, u8, &.{ prefix, c.entry.term });
+            for (try self.query(compound)) |row| {
+                if (row.redirects.len > 0 and row.glossary.len == 0) continue;
+                if (!conditionsForRulesIn(.de, row.rules).contains(.pos_v)) continue;
+                const chain = try self.scratch.alloc([]const u8, c.chain.len + 1);
+                chain[0] = "separated prefix";
+                @memcpy(chain[1..], c.chain);
+                try self.offer(.{
+                    .entry = row,
+                    .source_len = particle.end,
+                    .variant_steps = c.variant_steps,
+                    .exact = false,
+                    .chain = chain,
+                });
+            }
+        }
+    }
 };
+
+/// The last word before the end of the clause that starts at `from`, as
+/// a byte range of `text`, or null when the clause has no word after the
+/// one at its start. The clause ends at sentence punctuation, a comma,
+/// a colon or semicolon, a dash, or the end of `text`.
+const Span = struct { start: usize, end: usize };
+
+fn clauseLastWord(text: []const u8, from: usize) ?Span {
+    var i = from;
+    var last: ?Span = null;
+    while (i < text.len) {
+        const d = lang.decodeAt(text, i);
+        switch (d.cp) {
+            '.', '!', '?', ',', ';', ':', 0x2013, 0x2014, 0x2026 => break,
+            else => {},
+        }
+        if (lang.isLatinLetter(d.cp)) {
+            const start = i;
+            while (i < text.len) {
+                const w = lang.decodeAt(text, i);
+                if (!lang.isLatinLetter(w.cp) and !lang.isIgnorable(w.cp)) break;
+                i += w.len;
+            }
+            last = .{ .start = start, .end = i };
+            continue;
+        }
+        i += d.len;
+    }
+    return last;
+}
 
 /// One form in `Search.collect`'s queue: the text, what it could
 /// grammatically be, and the rule reasons that produced it, outermost
@@ -1745,7 +1950,15 @@ fn dupeEntry(alloc: std.mem.Allocator, e: Entry) !Entry {
         for (owned_glossary) |g| alloc.free(g);
         alloc.free(owned_glossary);
     }
+    const headline = try alloc.dupe(u8, e.headline);
+    errdefer alloc.free(headline);
+    // Redirects are followed by `lookup`, never handed out: a copy needs
+    // none, and an empty slice is what `deinit` expects to free.
+    const redirects = try alloc.alloc(Redirect, 0);
+    errdefer alloc.free(redirects);
     return .{
+        .headline = headline,
+        .redirects = redirects,
         .id = e.id,
         .term = term,
         .reading = reading,
@@ -1791,6 +2004,8 @@ fn queryTerm(alloc: std.mem.Allocator, dict: *Dict, term: []const u8) !?[]Entry 
             .tags = try resolveTags(alloc, dict, dict.lookup_stmt.columnText(8)),
             .sequence = dict.lookup_stmt.columnInt64(5),
             .score = dict.lookup_stmt.columnInt64(6),
+            .headline = try alloc.dupe(u8, dict.lookup_stmt.columnText(9)),
+            .redirects = try decodeRedirects(alloc, dict.lookup_stmt.columnText(10)),
         });
     }
     if (out.items.len == 0) {
@@ -1798,6 +2013,52 @@ fn queryTerm(alloc: std.mem.Allocator, dict: *Dict, term: []const u8) !?[]Entry 
         return null;
     }
     return try out.toOwnedSlice(alloc);
+}
+
+/// The `redirects` column: one item per redirect, joined by
+/// `glossary_sep`, each item's lemma, reason and extra joined by
+/// `redirect_field_sep`.
+const redirect_field_sep: u8 = 0x1E;
+
+fn encodeRedirects(a: std.mem.Allocator, redirects: []const Redirect) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (redirects, 0..) |rd, i| {
+        if (i > 0) try out.append(a, glossary_sep);
+        try out.appendSlice(a, rd.lemma);
+        try out.append(a, redirect_field_sep);
+        try out.appendSlice(a, rd.reason);
+        try out.append(a, redirect_field_sep);
+        try out.appendSlice(a, rd.extra);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn decodeRedirects(alloc: std.mem.Allocator, blob: []const u8) ![]const Redirect {
+    var out: std.ArrayList(Redirect) = .empty;
+    errdefer {
+        for (out.items) |rd| {
+            alloc.free(rd.lemma);
+            alloc.free(rd.reason);
+            alloc.free(rd.extra);
+        }
+        out.deinit(alloc);
+    }
+    if (blob.len == 0) return out.toOwnedSlice(alloc);
+    var items = std.mem.splitScalar(u8, blob, glossary_sep);
+    while (items.next()) |item| {
+        var fields = std.mem.splitScalar(u8, item, redirect_field_sep);
+        const lemma = fields.next() orelse continue;
+        const reason = fields.next() orelse "";
+        const extra = fields.next() orelse "";
+        const l = try alloc.dupe(u8, lemma);
+        errdefer alloc.free(l);
+        const why = try alloc.dupe(u8, reason);
+        errdefer alloc.free(why);
+        const x = try alloc.dupe(u8, extra);
+        errdefer alloc.free(x);
+        try out.append(alloc, .{ .lemma = l, .reason = why, .extra = x });
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// The delimiter joining a row's flattened glossary strings into the
@@ -1985,6 +2246,8 @@ fn insertTermBank(
             .score = jsonInt(row.items[4]) orelse 0,
             .sense_tags = try encodeSenseTags(sa, glossary.tags),
             .tags = try joinRowTags(sa, jsonString(row.items[2]) orelse "", jsonString(row.items[7]) orelse ""),
+            .headline = glossary.headline,
+            .redirects = try encodeRedirects(sa, glossary.redirects),
         }) catch {
             insert_stmt.reset();
             continue;
@@ -2005,6 +2268,8 @@ const Row = struct {
     score: i64,
     sense_tags: []const u8,
     tags: []const u8,
+    headline: []const u8 = "",
+    redirects: []const u8 = "",
 };
 
 fn insertRow(stmt: sqlite.Stmt, row: Row) sqlite.Error!void {
@@ -2016,6 +2281,8 @@ fn insertRow(stmt: sqlite.Stmt, row: Row) sqlite.Error!void {
     try stmt.bindInt64(6, row.score);
     try stmt.bindText(7, row.sense_tags);
     try stmt.bindText(8, row.tags);
+    try stmt.bindText(9, row.headline);
+    try stmt.bindText(10, row.redirects);
     _ = try stmt.step();
 }
 
@@ -2239,6 +2506,10 @@ fn parseGlossary(a: std.mem.Allocator, v: std.json.Value) std.mem.Allocator.Erro
     };
     var g: GlossaryBuilder = .{};
     for (arr.items) |item| {
+        if (parseRedirect(item)) |r| {
+            try g.redirects.append(a, r);
+            continue;
+        }
         const before = g.senses.items.len;
         try g.collect(a, item);
         g.pending.clearRetainingCapacity();
@@ -2253,13 +2524,69 @@ fn parseGlossary(a: std.mem.Allocator, v: std.json.Value) std.mem.Allocator.Erro
         try g.senses.append(a, try buf.toOwnedSlice(a));
         try g.tags.append(a, &.{});
     }
-    return .{ .senses = try g.senses.toOwnedSlice(a), .tags = try g.tags.toOwnedSlice(a) };
+    return .{
+        .senses = try g.senses.toOwnedSlice(a),
+        .tags = try g.tags.toOwnedSlice(a),
+        .redirects = try g.redirects.toOwnedSlice(a),
+        .headline = g.headline,
+    };
 }
+
+/// A glossary item of Yomitan's deinflection shape, `[lemma, [rule,
+/// ...]]`: this row is an inflected form of `lemma`, reached by the rules
+/// named. The Wiktionary dictionaries (wty, kaikki-to-yomitan) file
+/// every inflected form this way -- Häuser is `["Haus", ["nominative
+/// plural"]]` -- which is most of their rows. Null for any other item.
+///
+/// Spanish forms with pronouns attached name their lemma as a phrase
+/// ("comer combined with indirect object le and direct object lo"); the
+/// lemma is the part before " combined with", and the rest joins the
+/// reason so it isn't lost.
+fn parseRedirect(item: std.json.Value) ?Redirect {
+    const pair = switch (item) {
+        .array => |arr| arr,
+        else => return null,
+    };
+    if (pair.items.len != 2) return null;
+    const lemma_full = switch (pair.items[0]) {
+        .string => |str| str,
+        else => return null,
+    };
+    const rules = switch (pair.items[1]) {
+        .array => |arr| arr,
+        else => return null,
+    };
+    const cut = std.mem.indexOf(u8, lemma_full, " combined with ");
+    const lemma = std.mem.trim(u8, if (cut) |c| lemma_full[0..c] else lemma_full, " ");
+    if (lemma.len == 0) return null;
+    // The rule names, joined -- one string is all a reason has to be.
+    // Almost every row names exactly one; a chain is kept in order.
+    var reason: []const u8 = "";
+    for (rules.items) |r| {
+        if (r != .string or r.string.len == 0) continue;
+        reason = if (reason.len == 0) r.string else reason;
+        break;
+    }
+    return .{ .lemma = lemma, .reason = reason, .extra = if (cut) |c| lemma_full[c + 1 ..] else "" };
+}
+
+/// One `[lemma, [rules]]` glossary item: see `parseRedirect`.
+pub const Redirect = struct {
+    lemma: []const u8,
+    reason: []const u8,
+    /// What a phrase-shaped lemma said after the lemma itself ("combined
+    /// with indirect object me and direct object lo"), else empty.
+    extra: []const u8 = "",
+};
 
 /// `parseGlossary`'s result: one string per sense, and that sense's tags.
 const Glossary = struct {
     senses: []const []const u8 = &.{},
     tags: []const []const Tag = &.{},
+    redirects: []const Redirect = &.{},
+    /// The Wiktionary dictionaries' grammar line for the headword
+    /// ("Haus n (strong, genitive Hauses, plural Häuser)"), else empty.
+    headline: []const u8 = "",
 };
 
 /// The walk behind `parseGlossary`. Everything lives in the caller's
@@ -2269,6 +2596,8 @@ const GlossaryBuilder = struct {
     tags: std.ArrayList([]const Tag) = .empty,
     /// Tag spans seen since the last glossary list.
     pending: std.ArrayList(Tag) = .empty,
+    redirects: std.ArrayList(Redirect) = .empty,
+    headline: []const u8 = "",
 
     /// Appends one string per `data.content = "glossary"` list under `v`,
     /// each item flattened and joined with "; ", and gathers tag spans
@@ -2281,6 +2610,11 @@ const GlossaryBuilder = struct {
                 // The forms table labels its rows with tag spans too, but
                 // those describe spellings, not senses.
                 if (std.mem.eql(u8, role, "forms")) return;
+                // The Wiktionary dictionaries: a preamble (grammar line,
+                // etymology) and then an `ol` of senses.
+                if (std.mem.eql(u8, role, "preamble")) return self.collectPreamble(a, v);
+                if (std.mem.eql(u8, role, "glosses")) return self.collectGlosses(a, obj);
+                if (std.mem.eql(u8, role, "backlink")) return;
                 if (tagSpan(obj)) |tag| {
                     var label: std.ArrayList(u8) = .empty;
                     if (obj.get("content")) |c| try flattenTagLabel(a, c, &label);
@@ -2314,7 +2648,117 @@ const GlossaryBuilder = struct {
             else => {},
         }
     }
+
+    /// A Wiktionary dictionary's preamble: keeps the grammar line as the
+    /// entry's `headline`; the etymology is left out like the examples.
+    fn collectPreamble(self: *GlossaryBuilder, a: std.mem.Allocator, v: std.json.Value) std.mem.Allocator.Error!void {
+        switch (v) {
+            .array => |arr| for (arr.items) |item| try self.collectPreamble(a, item),
+            .object => |obj| {
+                if (std.mem.eql(u8, dataContent(obj), "Grammar-content")) {
+                    var buf: std.ArrayList(u8) = .empty;
+                    if (obj.get("content")) |c| try flattenText(a, c, &buf);
+                    if (self.headline.len == 0) self.headline = buf.items;
+                    return;
+                }
+                if (obj.get("content")) |c| try self.collectPreamble(a, c);
+            },
+            else => {},
+        }
+    }
+
+    /// A Wiktionary dictionary's `ol` of senses: one sense per `li`, its
+    /// badges as the sense's tags and its examples, synonyms and the like
+    /// left out. A sense's own `ol` of sub-senses follows it, one sense
+    /// each.
+    fn collectGlosses(self: *GlossaryBuilder, a: std.mem.Allocator, list: std.json.ObjectMap) std.mem.Allocator.Error!void {
+        const content = list.get("content") orelse return;
+        const items: []const std.json.Value = switch (content) {
+            .array => |arr| arr.items,
+            else => &.{content},
+        };
+        for (items) |item| {
+            var text: std.ArrayList(u8) = .empty;
+            var tags: std.ArrayList(Tag) = .empty;
+            var nested: std.ArrayList(std.json.ObjectMap) = .empty;
+            try senseText(a, item, &text, &tags, &nested);
+            if (text.items.len > 0) {
+                try self.senses.append(a, text.items);
+                try tags.insertSlice(a, 0, self.pending.items);
+                try self.tags.append(a, tags.items);
+                self.pending.clearRetainingCapacity();
+            }
+            for (nested.items) |sub| try self.collectGlosses(a, sub);
+        }
+    }
 };
+
+/// One Wiktionary-dictionary sense's text into `out`, its badges into
+/// `tags` and any nested sense lists into `nested`, for `collectGlosses`.
+fn senseText(
+    a: std.mem.Allocator,
+    v: std.json.Value,
+    out: *std.ArrayList(u8),
+    tags: *std.ArrayList(Tag),
+    nested: *std.ArrayList(std.json.ObjectMap),
+) std.mem.Allocator.Error!void {
+    switch (v) {
+        .string => |str| {
+            const t = std.mem.trim(u8, str, " \t\r\n");
+            if (t.len == 0) return;
+            if (out.items.len > 0) try out.append(a, ' ');
+            try out.appendSlice(a, t);
+        },
+        .array => |arr| for (arr.items) |item| try senseText(a, item, out, tags, nested),
+        .object => |obj| {
+            if (std.mem.eql(u8, dataContent(obj), "glosses")) return nested.append(a, obj);
+            if (std.mem.eql(u8, dataContent(obj), "tags")) {
+                if (obj.get("content")) |c| try collectWtyTags(a, c, tags);
+                return;
+            }
+            if (isSenseExtra(obj)) return;
+            if (obj.get("content")) |c| try senseText(a, c, out, tags, nested);
+        },
+        else => {},
+    }
+}
+
+fn collectWtyTags(a: std.mem.Allocator, v: std.json.Value, tags: *std.ArrayList(Tag)) std.mem.Allocator.Error!void {
+    switch (v) {
+        .array => |arr| for (arr.items) |item| try collectWtyTags(a, item, tags),
+        .object => |obj| {
+            if (wtyTag(obj)) |category| {
+                var label: std.ArrayList(u8) = .empty;
+                if (obj.get("content")) |c| try flattenTagLabel(a, c, &label);
+                if (label.items.len > 0) try tags.append(a, .{ .label = label.items, .category = category });
+                return;
+            }
+            if (obj.get("content")) |c| try collectWtyTags(a, c, tags);
+        },
+        else => {},
+    }
+}
+
+/// What a Wiktionary-dictionary sense leaves out of its text: the badges
+/// (collected as the sense's tags instead), the examples, synonyms and
+/// related words, each its own `data.content`.
+fn isSenseExtra(obj: std.json.ObjectMap) bool {
+    if (obj.get("tag")) |t| if (t == .string and std.mem.eql(u8, t.string, "details")) return true;
+    const role = dataContent(obj);
+    const extras = [_][]const u8{ "tags", "extra-info", "synonyms", "antonyms", "related-words", "backlink", "summary-entry" };
+    for (extras) |e| if (std.mem.eql(u8, role, e)) return true;
+    return std.mem.startsWith(u8, role, "details-entry");
+}
+
+/// A Wiktionary-dictionary badge: a span whose `data.content` is "tag",
+/// its category in `data.category` ("partOfSpeech", ...).
+fn wtyTag(obj: std.json.ObjectMap) ?[]const u8 {
+    if (!std.mem.eql(u8, dataContent(obj), "tag")) return null;
+    const data = obj.get("data") orelse return "";
+    if (data != .object) return "";
+    const c = data.object.get("category") orelse return "";
+    return if (c == .string) c.string else "";
+}
 
 /// The span's `data.content` when `obj` is a structured-content tag badge
 /// (`data.class = "tag"`), else null.
@@ -2417,7 +2861,9 @@ const schema_sql =
     \\  sequence INTEGER NOT NULL,
     \\  score INTEGER NOT NULL,
     \\  sense_tags TEXT NOT NULL,
-    \\  tags TEXT NOT NULL
+    \\  tags TEXT NOT NULL,
+    \\  headline TEXT NOT NULL DEFAULT '',
+    \\  redirects TEXT NOT NULL DEFAULT ''
     \\);
     \\CREATE TABLE tags (
     \\  name TEXT PRIMARY KEY,
@@ -2443,10 +2889,12 @@ const schema_sql =
 /// `term_meta`, the frequency table built from `term_meta_bank_*.json`.
 /// 5 adds `sense_tags` (the structured glossary's badges), `tags` (a row's
 /// `definitionTags` + `termTags`) and the `tags` table from
-/// `tag_bank_*.json`.
-pub const schema_version = "5";
+/// `tag_bank_*.json`. 6 adds `headline` and `redirects` for the
+/// Wiktionary dictionaries (see `parseRedirect`); a schema 5 index is
+/// migrated in place (`migrate5`), since nothing in it needs either.
+pub const schema_version = "6";
 
-const insert_sql = "INSERT INTO entries (term, reading, rules, glossary, sequence, score, sense_tags, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+const insert_sql = "INSERT INTO entries (term, reading, rules, glossary, sequence, score, sense_tags, tags, headline, redirects) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 const insert_tag_sql = "INSERT OR REPLACE INTO tags (name, category, ord, notes) VALUES (?, ?, ?, ?)";
 
@@ -2462,7 +2910,7 @@ const freq_sql = "SELECT term, reading, frequency, display FROM term_meta WHERE 
 
 /// Matches on the headword *or* its reading -- see `lookup` for why the
 /// reading half is essential.
-const lookup_sql = "SELECT id, term, reading, rules, glossary, sequence, score, sense_tags, tags FROM entries WHERE term = ?1 OR reading = ?1";
+const lookup_sql = "SELECT id, term, reading, rules, glossary, sequence, score, sense_tags, tags, headline, redirects FROM entries WHERE term = ?1 OR reading = ?1";
 
 const index_sql =
     \\CREATE INDEX IF NOT EXISTS idx_entries_term ON entries(term);
@@ -2496,14 +2944,45 @@ fn writeMeta(db: *sqlite.Db, title: []const u8) !void {
 /// An index from an older `schema_version` counts as not built, which
 /// sends it through the same drop-and-rebuild an interrupted build gets.
 fn isBuilt(db: *sqlite.Db) bool {
-    var complete = db.prepare("SELECT value FROM meta WHERE key = 'complete'") catch return false;
-    defer complete.finalize();
-    if (!(complete.step() catch false)) return false;
+    {
+        var complete = db.prepare("SELECT value FROM meta WHERE key = 'complete'") catch return false;
+        defer complete.finalize();
+        if (!(complete.step() catch false)) return false;
+    }
 
-    var schema = db.prepare("SELECT value FROM meta WHERE key = 'schema'") catch return false;
-    defer schema.finalize();
-    if (!(schema.step() catch false)) return false;
-    return std.mem.eql(u8, schema.columnText(0), schema_version);
+    var version_buf: [16]u8 = undefined;
+    const version = blk: {
+        var schema = db.prepare("SELECT value FROM meta WHERE key = 'schema'") catch return false;
+        defer schema.finalize();
+        if (!(schema.step() catch false)) return false;
+        const v = schema.columnText(0);
+        if (v.len > version_buf.len) return false;
+        @memcpy(version_buf[0..v.len], v);
+        break :blk version_buf[0..v.len];
+    };
+    if (std.mem.eql(u8, version, schema_version)) return true;
+    if (std.mem.eql(u8, version, "5")) return migrate5(db);
+    return false;
+}
+
+/// Brings a finished schema 5 index up to 6: the two new columns, empty,
+/// which is what a rebuild would give every dictionary a schema 5 index
+/// was built from (none had Wiktionary grammar lines or redirects as far
+/// as this module read them). Saves reinstalling Jitendex -- in
+/// wns-reader, whose installs keep only the index, re-downloading it --
+/// for columns it never fills.
+fn migrate5(db: *sqlite.Db) bool {
+    db.exec(
+        \\BEGIN;
+        \\ALTER TABLE entries ADD COLUMN headline TEXT NOT NULL DEFAULT '';
+        \\ALTER TABLE entries ADD COLUMN redirects TEXT NOT NULL DEFAULT '';
+        \\UPDATE meta SET value = '6' WHERE key = 'schema';
+        \\COMMIT;
+    ) catch {
+        db.exec("ROLLBACK") catch {};
+        return false;
+    };
+    return true;
 }
 
 /// An in-progress build, one `term_bank_*.json` file at a time --

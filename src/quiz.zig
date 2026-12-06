@@ -66,9 +66,67 @@ pub const novel_rules =
     "{\"choices\":[{\"text\":\"...\",\"correct\":true,\"tag\":\"\",\"why\":\"...\"}," ++
     "{\"text\":\"...\",\"correct\":false,\"tag\":\"grammar:...\",\"why\":\"...\"}],\"points\":[\"vocab:...\",\"grammar:...\"]}";
 
+/// The response contract for `language` and `medium`: `app_rules` and
+/// `novel_rules` for Japanese, word for word, and the same naming the
+/// language for the others. Static.
+pub fn rulesFor(language: ai.Language, medium: ai.Medium) []const u8 {
+    return switch (language) {
+        .ja => switch (medium) {
+            .manga => app_rules,
+            .novel => novel_rules,
+        },
+        inline else => |l| switch (medium) {
+            .manga => comptime spacedRules(l, .manga),
+            .novel => comptime spacedRules(l, .novel),
+        },
+    };
+}
+
+fn spacedRules(comptime l: ai.Language, comptime medium: ai.Medium) []const u8 {
+    const name = l.name();
+    const examples = switch (l) {
+        .de => "`grammar:dative-case`, `grammar:separable-verb`",
+        .fr => "`grammar:subjonctif`, `grammar:passe-compose`",
+        .es => "`grammar:subjuntivo`, `grammar:ser-vs-estar`",
+        .ja => unreachable,
+    };
+    const intro = switch (medium) {
+        .manga => "You write a quick comprehension check for someone reading a " ++ name ++ " comic, so they can " ++
+            "guess what a speech bubble means before seeing the answer. You are given the OCR text of " ++
+            "one bubble, sometimes with the bubbles before and after it for context.\n\n",
+        .novel => "You write a quick comprehension check for someone reading a " ++ name ++ " novel, so they can " ++
+            "guess what a sentence means before seeing the answer. You are given one sentence, " ++
+            "sometimes with the sentences before and after it for context.\n\n",
+    };
+    const unit = if (medium == .manga) "bubble" else "sentence";
+    const ocr = if (medium == .manga)
+        "The text comes from OCR and may contain recognition errors; read it as what it most likely " ++
+            "says. "
+    else
+        "";
+    return intro ++
+        "Write exactly 4 short English readings of the current " ++ unit ++ ": one correct, natural " ++
+        "translation and three wrong ones. Each wrong one must look plausible to a learner and come " ++
+        "from exactly ONE specific misunderstanding of the " ++ name ++ ": a misread or confused word, a " ++
+        "misparsed conjugation or grammar pattern, the wrong case, subject or object, the wrong tense, " ++
+        "negation or mood. Keep all four about the same length and style so the right one " ++
+        "doesn't stand out. Where words are listed as unfamiliar to the reader, prefer " ++
+        "misunderstandings involving them.\n\n" ++
+        "For each choice give `tag`: the misunderstanding it comes from, written as " ++
+        "`vocab:<the word's dictionary form in " ++ name ++ ">` or `grammar:<short-english-kebab-name>` " ++
+        "(e.g. " ++ examples ++ "), and an empty string for the " ++
+        "correct choice. Give `why`: one short sentence saying why it is right or what it gets " ++
+        "wrong. Also list in `points` every word and grammar point the " ++ unit ++ " tests, in the same " ++
+        "two formats.\n\n" ++
+        ocr ++ "Reply with only this JSON object -- no prose, no markdown, no code fences:\n" ++
+        "{\"choices\":[{\"text\":\"...\",\"correct\":true,\"tag\":\"\",\"why\":\"...\"}," ++
+        "{\"text\":\"...\",\"correct\":false,\"tag\":\"grammar:...\",\"why\":\"...\"}],\"points\":[\"vocab:...\",\"grammar:...\"]}";
+}
+
 pub const PromptInput = struct {
     dialog: []const u8,
     medium: ai.Medium = .manga,
+    language: ai.Language = .ja,
     previous: ?[]const u8 = null,
     next: ?[]const u8 = null,
     level: learn.Level = .none,
@@ -80,12 +138,9 @@ pub const PromptInput = struct {
 /// The two messages a quiz request carries; send them like any other
 /// `ai.Prompt`.
 pub fn buildPrompt(alloc: std.mem.Allocator, in: PromptInput) !ai.Prompt {
-    const rules = switch (in.medium) {
-        .manga => app_rules,
-        .novel => novel_rules,
-    };
+    const rules = rulesFor(in.language, in.medium);
     const instructions = if (in.level != .none)
-        try std.fmt.allocPrint(alloc, "{s}\n\nThe reader is at about JLPT {s}.", .{ rules, in.level.label() })
+        try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ rules, in.level.sentence() })
     else
         try alloc.dupe(u8, rules);
     errdefer alloc.free(instructions);
