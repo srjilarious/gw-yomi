@@ -19,7 +19,7 @@ others came keep working unchanged.
 | `lang` | The four languages: ISO codes and tags, word characters and boundaries, and detecting which one a text is in |
 | `kana` | Yomitan's text normalizations and variants |
 | `latin` | The German/French/Spanish counterpart: case folding, apostrophes and soft hyphens, French elision, Spanish accents, and where a phrase of whole words can end |
-| `dict` | Yomitan dictionaries indexed into SQLite, with Yomitan-style deinflection, ranking, frequency and grouping. `lookupIn` takes a language: German, French and Spanish scan whole words, follow the Wiktionary dictionaries' form rows (Häuser → Haus) and a small rule table (`latin_rules`), and German finds a separated prefix at the end of the clause (fängt ... an → anfangen) |
+| `dict` | Yomitan dictionaries indexed into SQLite, with Yomitan-style deinflection, ranking, frequency and grouping. `lookupIn` takes a language: German, French and Spanish scan whole words, follow the Wiktionary dictionaries' form rows (Häuser → Haus) and a small rule table (`latin_rules`), German finds a separated prefix at the end of the clause (fängt ... an → anfangen), and a German compound the dictionary lacks is split into its parts, the head first (Haustürschlüssel → Schlüssel, Haustür) |
 | `sqlite` | The thin wrapper over SQLite `dict` uses |
 | `crop` | An Anki card's image: crop box maths and decode, crop, downscale, JPEG |
 | `anki` | An Anki note: fields rendered as HTML (furigana alignment, cloze split, senses, a Wiktionary entry's grammar line), the audio URL or a Wiktionary/Lingua Libre audio lookup, and the AnkiConnect `addNote` request |

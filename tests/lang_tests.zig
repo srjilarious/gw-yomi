@@ -227,6 +227,68 @@ pub fn dictLooksUpALowerCasedSentenceStartTest(_: std.Io, alloc: std.mem.Allocat
     try testz.expectEqual(m.hits[0].variant_steps, 1);
 }
 
+const de_compound_bank =
+    \\[["Haus","","n","n",0,["house"],0,""],
+    \\ ["Tür","","n","n",0,["door"],0,""],
+    \\ ["Haustür","","n","n",0,["front door"],0,""],
+    \\ ["Schlüssel","","n","n",0,["key"],0,""],
+    \\ ["Schlüsseln","","non-lemma","n",0,[["Schlüssel",["dative plural"]]],0,""],
+    \\ ["Arbeit","","n","n",0,["work"],0,""],
+    \\ ["Amt","","n","n",0,["office"],0,""],
+    \\ ["Samt","","n","n",0,["velvet"],0,""],
+    \\ ["Schule","","n","n",0,["school"],0,""],
+    \\ ["Buch","","n","n",0,["book"],0,""],
+    \\ ["Schulbuch","","n","n",0,["school book"],0,""]]
+;
+
+pub fn dictSplitsAGermanCompoundHeadFirstTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_compound_bank}, &.{}, null);
+    defer d.deinit();
+    const text = "Haustürschlüsseln lagen da.";
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, text, .{})).?;
+    defer m.deinit(alloc);
+    // The fewest parts, the shortest head: Haustür + Schlüssel, the head
+    // first, deinflected, each hit covering its own part.
+    try testz.expectEqual(m.hits.len, 2);
+    try testz.expectEqualStr(m.hits[0].entry.term, "Schlüssel");
+    try testz.expectEqualStr(m.hits[0].reason.?, "dative plural, in compound Haustür\u{00B7}schlüsseln");
+    try testz.expectEqual(m.hits[0].source_start, "Haustür".len);
+    try testz.expectEqual(m.hits[0].source_len, "Haustürschlüsseln".len);
+    try testz.expectEqualStr(m.hits[1].entry.term, "Haustür");
+    try testz.expectEqual(m.hits[1].source_start, 0);
+    try testz.expectEqual(m.hits[1].source_len, "Haustür".len);
+
+    // Off, as `learn.scan` asks: nothing.
+    try testz.expectTrue((try dict.lookupIn(alloc, &d, null, .rank, .de, text, .{ .compounds = false })) == null);
+}
+
+pub fn dictSplitsAGermanCompoundAtItsLinkingElementTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_compound_bank}, &.{}, null);
+    defer d.deinit();
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, "Arbeitsamt", .{})).?;
+    defer m.deinit(alloc);
+    // Arbeit-s-amt, not Arbeit + Samt.
+    try testz.expectEqualStr(m.hits[0].entry.term, "Amt");
+    try testz.expectEqualStr(m.hits[1].entry.term, "Arbeit");
+    try testz.expectEqualStr(m.hits[1].reason.?, "linking -s-, in compound Arbeits\u{00B7}amt");
+
+    // A dropped ending put back: Schul-amt is Schule.
+    const school = (try dict.lookupIn(alloc, &d, null, .rank, .de, "Schulamt", .{})).?;
+    defer school.deinit(alloc);
+    try testz.expectEqualStr(school.hits[1].entry.term, "Schule");
+    try testz.expectEqualStr(school.hits[1].reason.?, "compound stem, in compound Schul\u{00B7}amt");
+}
+
+pub fn dictLooksUpAWholeGermanCompoundFirstTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_compound_bank}, &.{}, null);
+    defer d.deinit();
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, "Schulbuch", .{})).?;
+    defer m.deinit(alloc);
+    // In the dictionary as it is: not split.
+    try testz.expectEqual(m.hits.len, 1);
+    try testz.expectEqualStr(m.hits[0].entry.term, "Schulbuch");
+}
+
 const fr_bank =
     \\[["homme","","n masc","n",0,["man"],0,""],
     \\ ["l'","","artic","",0,["the"],0,""],

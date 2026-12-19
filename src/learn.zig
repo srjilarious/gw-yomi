@@ -570,7 +570,8 @@ pub fn scan(
 
 /// `scan` in `language`. A spaced language's text is looked up a word at
 /// a time (`dict.lookupIn`, without German's reach for a separated
-/// prefix, which would swallow the words in between), so a phrase entry
+/// prefix, which would swallow the words in between, or its compound
+/// parts, which aren't the word as written), so a phrase entry
 /// ("il y a") is one token and anything else is one word.
 pub fn scanIn(
     alloc: std.mem.Allocator,
@@ -639,7 +640,7 @@ fn scanWords(
             if (!language.isWordChar(c.cp)) break;
             word_end += c.len;
         }
-        const m = (try dict.lookupIn(alloc, d, freq, order, language, text[i..], .{ .separable = false })) orelse {
+        const m = (try dict.lookupIn(alloc, d, freq, order, language, text[i..], .{ .separable = false, .compounds = false })) orelse {
             i = word_end;
             continue;
         };

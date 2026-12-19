@@ -1356,10 +1356,15 @@ pub const max_chain_rules: usize = 12;
 /// does -- see `rankBefore`.
 pub const Hit = struct {
     entry: Entry,
-    /// How many bytes of the looked-up text this hit covers. Different
-    /// hits in one `Match` can cover different lengths (食べ物, then 食べる
-    /// off its first two characters, then 食 alone).
+    /// How many bytes of the looked-up text this hit covers, counted
+    /// from the start of the text. Different hits in one `Match` can
+    /// cover different lengths (食べ物, then 食べる off its first two
+    /// characters, then 食 alone).
     source_len: usize,
+    /// Where the hit starts, in bytes of the looked-up text: 0 except
+    /// for a part of a German compound (`compoundParts`), which covers
+    /// `text[source_start..source_len]`.
+    source_start: usize = 0,
     /// Every rule reason applied along the chain that reached `entry`,
     /// innermost (closest to the dictionary form) first, joined with
     /// ", " -- e.g. "causative, negative". Null for a direct hit. Owned by
@@ -1531,6 +1536,12 @@ pub const LookupOptions = struct {
     /// off, since a match that reaches across the clause would skip the
     /// words in between.
     separable: bool = true,
+    /// German: when the first word isn't in the dictionary as a whole,
+    /// split it into the words it's compounded from and look those up,
+    /// the head (last) part first ("Haustürschlüssel" is Schlüssel, then
+    /// Tür, then Haus). `learn.scan` turns it off: it's slow for every
+    /// word on a page, and a part isn't the word the reader is learning.
+    compounds: bool = true,
 };
 
 /// `lookup` in `language`. Japanese is exactly `lookup`. A spaced
@@ -1566,6 +1577,9 @@ pub fn lookupIn(
             }
         }
         if (language == .de and options.separable and ends.len > 0) try search.separatedPrefix(text, ends[0]);
+        if (language == .de and options.compounds and ends.len > 0 and !search.foundSpan(ends[0])) {
+            try search.compoundParts(text[0..ends[0]]);
+        }
     } else {
         var bounds: [max_scan_codepoints + 1]usize = undefined;
         var n_bounds: usize = 0;
@@ -1620,6 +1634,7 @@ pub fn lookupIn(
         try hits.append(alloc, .{
             .entry = entry,
             .source_len = c.source_len,
+            .source_start = c.source_start,
             .reason = reason,
             .depth = @intCast(c.chain.len),
             .variant_steps = c.variant_steps,
@@ -1641,6 +1656,7 @@ pub fn lookupIn(
 const Candidate = struct {
     entry: Entry,
     source_len: usize,
+    source_start: usize = 0,
     variant_steps: u8,
     exact: bool,
     /// The frequency dictionary's number for this headword, or null when
@@ -1711,8 +1727,10 @@ const Search = struct {
     scratch: std.mem.Allocator,
     dict: *Dict,
     language: Language = .ja,
-    /// The prefix length and variant currently being searched.
+    /// The prefix length and variant currently being searched; a
+    /// compound part also starts at `source_start`.
     source_len: usize = 0,
+    source_start: usize = 0,
     variant_steps: u8 = 0,
     queried: std.StringHashMapUnmanaged([]const Entry) = .empty,
     /// Keyed by the row's `id`. Insertion-ordered, which doesn't matter
@@ -1746,9 +1764,15 @@ const Search = struct {
     /// at the same depth, the one whose rules come first in
     /// `deinflect_rules` is offered first and kept.
     fn collect(self: *Search, text: []const u8) !void {
+        try self.collectWith(text, &.{});
+    }
+
+    /// `collect`, with `chain` as the reasons already applied to reach
+    /// `text` (a compound part's linking element).
+    fn collectWith(self: *Search, text: []const u8, chain: []const []const u8) !void {
         var queue: std.ArrayList(Form) = .empty;
         var visited: std.HashMapUnmanaged(FormKey, void, FormKey.Context, std.hash_map.default_max_load_percentage) = .empty;
-        try queue.append(self.scratch, .{ .text = text, .conditions = cond.none, .chain = &.{} });
+        try queue.append(self.scratch, .{ .text = text, .conditions = cond.none, .chain = chain });
         try visited.put(self.scratch, .{ .text = text, .conditions = cond.none }, {});
 
         var qi: usize = 0;
@@ -1776,6 +1800,7 @@ const Search = struct {
                 try self.offer(.{
                     .entry = row,
                     .source_len = self.source_len,
+                    .source_start = self.source_start,
                     .variant_steps = self.variant_steps,
                     .exact = std.mem.eql(u8, row.term, form.text),
                     .chain = form.chain,
@@ -1812,6 +1837,161 @@ const Search = struct {
     fn offer(self: *Search, c: Candidate) !void {
         const gop = try self.best.getOrPut(self.scratch, c.entry.id);
         if (!gop.found_existing or c.betterRouteThan(gop.value_ptr.*)) gop.value_ptr.* = c;
+    }
+
+    /// Whether anything found so far covers exactly the first `len` bytes.
+    fn foundSpan(self: *Search, len: usize) bool {
+        for (self.best.values()) |c| {
+            if (c.source_start == 0 and c.source_len == len) return true;
+        }
+        return false;
+    }
+
+    /// German compounds: `word` (the first word of the text, not in the
+    /// dictionary as a whole) split into parts that each are, and every
+    /// part's entries offered with the part's span and the reason
+    /// "in compound Haus·tür·schlüssel".
+    ///
+    /// **The split.** Every part but the last is a modifier, looked up
+    /// as written, without a linking element (-s-, -es-, -n-, -en-, -er-,
+    /// -e-, -ens-, -nen-: Arbeitsamt, Bundestag, Kinderbuch) or with an
+    /// ending the compound dropped (Schul-buch is Schule, Schreib-tisch
+    /// schreiben). The last part, the head, is looked up like any word,
+    /// deinflected, since that's where the compound's own ending is
+    /// (Haustürschlüsseln). Of the splits where every part is found, the
+    /// one with the fewest parts wins, then the one with the shortest
+    /// head, then (within the modifiers, the same way) the shortest last
+    /// modifier: Haustür·schlüssel over Haus·türschlüssel, and Arbeits·amt
+    /// over Arbeit·samt.
+    ///
+    /// **The order.** A part's hits cover up to its own end
+    /// (`source_len`), so the longest-source rule ranks the head first,
+    /// then the modifiers from right to left: the head decides what the
+    /// compound means.
+    fn compoundParts(self: *Search, word: []const u8) !void {
+        // Codepoint boundaries; letters (and soft hyphens) only.
+        var bounds: std.ArrayList(usize) = .empty;
+        var i: usize = 0;
+        while (i < word.len) {
+            const d = lang.decodeAt(word, i);
+            if (!lang.isLatinLetter(d.cp) and !lang.isIgnorable(d.cp)) return;
+            try bounds.append(self.scratch, i);
+            i += d.len;
+        }
+        try bounds.append(self.scratch, word.len);
+        const n = bounds.items.len - 1;
+        if (n < 2 * compound_min_part or n > compound_max_codepoints) return;
+
+        // Modifier parts: `parts[j]` is the fewest modifiers covering the
+        // first `j` codepoints, null when nothing does, and `from[j]`
+        // where the last of them starts.
+        const parts = try self.scratch.alloc(?u8, n + 1);
+        const from = try self.scratch.alloc(usize, n + 1);
+        const found = try self.scratch.alloc(?[]const Candidate, n + 1);
+        @memset(parts, null);
+        @memset(found, null);
+        parts[0] = 0;
+        var j: usize = compound_min_part;
+        while (j + compound_min_part <= n) : (j += 1) {
+            var start: usize = 0;
+            while (start + compound_min_part <= j) : (start += 1) {
+                const before = parts[start] orelse continue;
+                // Ascending `start` with `<=`: a tie goes to the shorter
+                // last modifier.
+                if (parts[j]) |p| if (before + 1 > p) continue;
+                const got = try self.partCandidates(word, bounds.items[start], bounds.items[j], .modifier);
+                if (got.len == 0) continue;
+                parts[j] = before + 1;
+                from[j] = start;
+                found[j] = got;
+            }
+        }
+
+        // The head: the shortest one, among the splits with the fewest
+        // parts, that is a word.
+        var best_parts: usize = std.math.maxInt(usize);
+        var head_start: usize = 0;
+        var head: []const Candidate = &.{};
+        var t: usize = n - compound_min_part;
+        while (t >= compound_min_part) : (t -= 1) {
+            const modifiers = parts[t] orelse continue;
+            if (modifiers + 1 >= best_parts) continue;
+            const got = try self.partCandidates(word, bounds.items[t], word.len, .head);
+            if (got.len == 0) continue;
+            best_parts = modifiers + 1;
+            head_start = t;
+            head = got;
+        }
+        if (head.len == 0) return;
+
+        // The parts' starts, left to right, for the label.
+        var starts: std.ArrayList(usize) = .empty;
+        var at = head_start;
+        while (at > 0) : (at = from[at]) try starts.append(self.scratch, at);
+        std.mem.reverse(usize, starts.items);
+        var label: std.ArrayList(u8) = .empty;
+        try label.appendSlice(self.scratch, "in compound ");
+        var prev: usize = 0;
+        for (starts.items) |s| {
+            try label.appendSlice(self.scratch, word[bounds.items[prev]..bounds.items[s]]);
+            try label.appendSlice(self.scratch, "\u{00B7}");
+            prev = s;
+        }
+        try label.appendSlice(self.scratch, word[bounds.items[prev]..]);
+
+        try self.offerPart(head, label.items);
+        at = head_start;
+        while (at > 0) : (at = from[at]) try self.offerPart(found[at].?, label.items);
+    }
+
+    /// `candidates` offered with `label` as their outermost reason.
+    fn offerPart(self: *Search, candidates: []const Candidate, label: []const u8) !void {
+        for (candidates) |c| {
+            var part = c;
+            const chain = try self.scratch.alloc([]const u8, c.chain.len + 1);
+            chain[0] = label;
+            @memcpy(chain[1..], c.chain);
+            part.chain = chain;
+            try self.offer(part);
+        }
+    }
+
+    const PartKind = enum { modifier, head };
+
+    /// What `word[start..end]` is found as, as one part of a compound,
+    /// searched apart from the lookup's own results. A head is looked up
+    /// like a word; a modifier also with its linking element off or its
+    /// dropped ending back on (`compound_links`). Owned by the scratch.
+    fn partCandidates(self: *Search, word: []const u8, start: usize, end: usize, kind: PartKind) ![]const Candidate {
+        var sub: Search = .{
+            .scratch = self.scratch,
+            .dict = self.dict,
+            .language = self.language,
+            .source_start = start,
+            .source_len = end,
+            // One query cache for every part tried: the same forms come
+            // up again for overlapping parts.
+            .queried = self.queried,
+        };
+        defer self.queried = sub.queried;
+        const part = word[start..end];
+        for (try latin.variants(self.scratch, self.language, part)) |v| {
+            sub.variant_steps = v.steps;
+            try sub.collect(v.text);
+            if (kind == .head) continue;
+            for (compound_links) |link| {
+                if (link.strip.len > 0) {
+                    if (!std.mem.endsWith(u8, v.text, link.strip)) continue;
+                    if (v.text.len - link.strip.len < 2) continue;
+                }
+                const stem = v.text[0 .. v.text.len - link.strip.len];
+                const form = try std.mem.concat(self.scratch, u8, &.{ stem, link.add });
+                const chain = try self.scratch.alloc([]const u8, 1);
+                chain[0] = link.reason;
+                try sub.collectWith(form, chain);
+            }
+        }
+        return sub.best.values();
     }
 
     /// German's separated prefix: when the clause the first word of
@@ -1851,6 +2031,32 @@ const Search = struct {
             }
         }
     }
+};
+
+/// The shortest part of a German compound `Search.compoundParts` splits
+/// off, in codepoints: "Amt", "Tür" and "Eis" are words, but most
+/// two-letter strings are some pronoun or abbreviation.
+const compound_min_part: usize = 3;
+
+/// The longest word `Search.compoundParts` tries to split, in codepoints.
+const compound_max_codepoints: usize = 40;
+
+/// A modifier's linking element taken off (`strip`) or the ending the
+/// compound dropped put back (`add`), with the reason shown for it.
+const CompoundLink = struct { strip: []const u8 = "", add: []const u8 = "", reason: []const u8 };
+
+const compound_links = [_]CompoundLink{
+    .{ .strip = "ens", .reason = "linking -ens-" },
+    .{ .strip = "nen", .reason = "linking -nen-" },
+    .{ .strip = "es", .reason = "linking -es-" },
+    .{ .strip = "en", .reason = "linking -en-" },
+    .{ .strip = "er", .reason = "linking -er-" },
+    .{ .strip = "s", .reason = "linking -s-" },
+    .{ .strip = "n", .reason = "linking -n-" },
+    .{ .strip = "e", .reason = "linking -e-" },
+    .{ .add = "e", .reason = "compound stem" },
+    .{ .add = "en", .reason = "compound stem" },
+    .{ .add = "n", .reason = "compound stem" },
 };
 
 /// The last word before the end of the clause that starts at `from`, as
