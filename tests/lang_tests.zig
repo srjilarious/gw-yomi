@@ -362,6 +362,64 @@ pub fn dictLooksUpAWholeGermanCompoundFirstTest(_: std.Io, alloc: std.mem.Alloca
     try testz.expectEqualStr(m.hits[0].entry.term, "Schulbuch");
 }
 
+// Rows as the Wiktionary de-en dictionary has them: beeidigen but no
+// beeiden, and the stray short words a loose split used to land on.
+const de_stem_bank =
+    \\[["beeidigen","","v weak","v",0,["to swear to"],0,""],
+    \\ ["beeidigt","","non-lemma","v",0,[["beeidigen",["past participle"]]],0,""],
+    \\ ["amtshandeln","","v","v",0,["to act officially"],0,""],
+    \\ ["t","","non-lemma","v",0,[["amtshandeln",["second-person plural subjunctive II"]]],0,""],
+    \\ ["Be","","n neut","n",0,["beryllium"],0,""],
+    \\ ["Id","","n neut","n",0,["id"],0,""],
+    \\ ["Idee","","n fem","n",0,["idea"],0,""],
+    \\ ["Teekanne","","n fem","n",0,["teapot"],0,""],
+    \\ ["Teekannen","","non-lemma","n",0,[["Teekanne",["plural"]]],0,""],
+    \\ ["Deckel","","n masc","n",0,["lid"],0,""],
+    \\ ["deckeln","","v weak","v",0,["to cap"],0,""],
+    \\ ["deckel","","non-lemma","v",0,[["deckeln",["first-person singular present"]]],0,""]]
+;
+
+pub fn dictRefusesAnImplausibleCompoundSplitTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_stem_bank}, &.{}, null);
+    defer d.deinit();
+    // Not bee·ide·ter (Be, Idee, and "ter" as a declined form of
+    // amtshandeln): with no split, a guess from the stem.
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, "beeideter Zeuge", .{})).?;
+    defer m.deinit(alloc);
+    try testz.expectEqual(m.hits.len, 1);
+    try testz.expectEqualStr(m.hits[0].entry.term, "beeidigen");
+    try testz.expectEqualStr(m.hits[0].reason.?, "same stem beeid-");
+    try testz.expectEqual(m.hits[0].source_start, 0);
+    try testz.expectEqual(m.hits[0].source_len, "beeideter".len);
+
+    // Off, as `learn.scan` asks: nothing.
+    try testz.expectTrue((try dict.lookupIn(alloc, &d, null, .rank, .de, "beeideter", .{ .stems = false })) == null);
+}
+
+pub fn dictPrefersANounHeadInACapitalizedCompoundTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_stem_bank}, &.{}, null);
+    defer d.deinit();
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, "Teekannendeckel", .{})).?;
+    defer m.deinit(alloc);
+    // Deckel, not deckeln's "deckel": inside a capitalized compound the
+    // part is lower case only because it's inside.
+    try testz.expectEqualStr(m.hits[0].entry.term, "Deckel");
+    try testz.expectEqualStr(m.hits[1].entry.term, "deckeln");
+    try testz.expectEqualStr(m.hits[2].entry.term, "Teekanne");
+}
+
+pub fn germanStemTakesTheEndingOffTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testz.expectEqualStr((try dict.germanStem(a, "beeideter")).?, "beeid");
+    try testz.expectEqualStr((try dict.germanStem(a, "Beeidet")).?, "beeid");
+    try testz.expectEqualStr((try dict.germanStem(a, "beeiden")).?, "beeid");
+    // Too short a stem to guess from, or not a word.
+    try testz.expectTrue((try dict.germanStem(a, "guten")) == null);
+    try testz.expectTrue((try dict.germanStem(a, "B2B-Markt")) == null);
+}
+
 const fr_bank =
     \\[["homme","","n masc","n",0,["man"],0,""],
     \\ ["l'","","artic","",0,["the"],0,""],

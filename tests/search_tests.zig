@@ -258,3 +258,29 @@ pub fn searchPutsTheSpellingAsTypedFirstTest(_: std.Io, alloc: std.mem.Allocator
     defer other.deinit(alloc);
     try testz.expectEqualStr(other.hits[0].entry.term, "ano");
 }
+
+const de_stem_bank =
+    \\[["beeidigen","","v weak","v",0,["to swear to"],0,""],
+    \\ ["beeidigt","","non-lemma","v",0,[["beeidigen",["past participle"]]],0,""],
+    \\ ["beenden","","v weak","v",0,["to end"],0,""],
+    \\ ["Haus","","n neut","n",0,["house"],0,""],
+    \\ ["Hauses","","non-lemma","n",0,[["Haus",["genitive singular"]]],0,""],
+    \\ ["Hausarzt","","n masc","n",0,["family doctor"],0,""]]
+;
+
+pub fn searchGuessesFromTheStemOfAnUnknownSpellingTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_stem_bank}, &.{}, null);
+    defer d.deinit();
+    // No beeiden: beeidigen shares its stem, and comes before beenden,
+    // a typo away.
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "beeiden", .{})).?;
+    defer m.deinit(alloc);
+    try testz.expectEqualStr(m.hits[0].entry.term, "beeidigen");
+    try testz.expectEqualStr(m.hits[0].reason.?, "same stem beeid-");
+    try testz.expectEqualStr(m.hits[1].entry.term, "beenden");
+
+    // A spelling the dictionary has gets no guesses: not Hausarzt.
+    const known = (try dict.search(alloc, &d, null, .rank, .de, "Hauses", .{})).?;
+    defer known.deinit(alloc);
+    for (known.hits) |h| try testz.expectNotEqualStr(h.entry.term, "Hausarzt");
+}

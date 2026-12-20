@@ -1556,6 +1556,11 @@ pub const LookupOptions = struct {
     /// Tür, then Haus). `learn.scan` turns it off: it's slow for every
     /// word on a page, and a part isn't the word the reader is learning.
     compounds: bool = true,
+    /// German: when nothing at all is found for the first word, offer the
+    /// dictionary's words that share its stem (`germanStem`) as guesses:
+    /// "beeideter" is beeid-, and the dictionary has beeidigen. Off in
+    /// `learn.scan` and in `search`, which has a tier of its own for it.
+    stems: bool = true,
 };
 
 /// `lookup` in `language`. Japanese is exactly `lookup`. A spaced
@@ -1593,6 +1598,9 @@ pub fn lookupIn(
         if (language == .de and options.separable and ends.len > 0) try walk.separatedPrefix(text, ends[0]);
         if (language == .de and options.compounds and ends.len > 0 and !walk.foundSpan(ends[0])) {
             try walk.compoundParts(text[0..ends[0]]);
+        }
+        if (language == .de and options.stems and ends.len > 0 and walk.best.count() == 0) {
+            try walk.sameStem(text[0..ends[0]]);
         }
     } else {
         var bounds: [max_scan_codepoints + 1]usize = undefined;
@@ -1678,10 +1686,14 @@ pub const SearchOptions = struct {
     /// Also look the query up as text, deinflected (`lookupIn`), and
     /// offer the words that cover all of it.
     deinflect: bool = true,
+    /// German: the words that share the query's stem (`germanStem`),
+    /// when the dictionary doesn't have the query's own spelling:
+    /// "beeiden" is beeid-, which finds beeidigen.
+    stems: bool = true,
 };
 
 /// How a `search` hit's spelling relates to the query, best first.
-const SearchTier = enum(u8) { exact, deinflected, prefix, one_edit, two_edits };
+const SearchTier = enum(u8) { exact, deinflected, prefix, stem, one_edit, two_edits };
 
 /// The dictionary searched for what the reader typed, rather than looked
 /// up from text: `query` folded (`fold.zig`) and matched against every
@@ -1694,7 +1706,10 @@ const SearchTier = enum(u8) { exact, deinflected, prefix, one_edit, two_edits };
 ///    rules as the reason -- so a search is never worse than tapping the
 ///    word;
 /// 3. the words it's the start of, shortest first (`prefix`);
-/// 4. the words one edit from it, then two (`typos`).
+/// 4. in German, when the dictionary doesn't have the spelling, the
+///    words that start with its stem (`stems`), with "same stem beeid-"
+///    as the reason;
+/// 5. the words one edit from it, then two (`typos`).
 ///
 /// Within a tier, an entry spelled exactly as typed (case aside) comes
 /// first -- "año" puts año before ano, "ano" the other way round -- then
@@ -1734,6 +1749,18 @@ pub fn search(
     }
     if (options.prefix) {
         for (try fuzzy.prefixMatches(a, index, q, options.limit * 2)) |i| try picks.append(a, .{ .spelling = i, .tier = .prefix });
+    }
+    // Only for a spelling the dictionary doesn't have: "Hauses" is there,
+    // and every haus- word isn't what it means.
+    var stem_reason: ?[]const u8 = null;
+    const has_exact = picks.items.len > 0 and picks.items[0].tier == .exact;
+    if (options.stems and language == .de and !has_exact) {
+        if (try germanStem(a, typed)) |stem| {
+            stem_reason = try std.fmt.allocPrint(a, "same stem {s}-", .{stem});
+            for (try fuzzy.prefixMatches(a, index, try fold_mod.fold(a, stem), options.limit * 2)) |i| {
+                try picks.append(a, .{ .spelling = i, .tier = .stem });
+            }
+        }
     }
     if (options.typos) {
         const max = fuzzy.maxDistanceFor(std.unicode.utf8CountCodepoints(q) catch q.len);
@@ -1791,6 +1818,10 @@ pub fn search(
 
     const all = found.values();
     for (all) |*c| c.as_typed = eqlIgnoringCase(c.entry.term, typed) or eqlIgnoringCase(c.entry.reading, typed);
+    // A stem guess says so, whichever of its forms it was reached by.
+    for (all) |*c| if (c.tier == .stem) {
+        c.reason = stem_reason;
+    };
     if (freq) |f| {
         for (all) |*c| {
             if (frequencyFor(f, order, c.entry.term, c.entry.reading)) |got| {
@@ -1855,7 +1886,7 @@ pub fn search(
 /// the reason. A compound's parts don't cover the whole word, so they're
 /// left out.
 fn addDeinflected(a: std.mem.Allocator, dict: *Dict, language: Language, typed: []const u8, found: anytype) !void {
-    const m = (try lookupIn(a, dict, null, .rank, language, typed, .{ .separable = false, .compounds = false })) orelse return;
+    const m = (try lookupIn(a, dict, null, .rank, language, typed, .{ .separable = false, .compounds = false, .stems = false })) orelse return;
     for (m.hits) |hit| {
         if (hit.source_start != 0 or hit.source_len != typed.len) continue;
         if (hit.entry.glossary.len == 0) continue;
@@ -1883,7 +1914,7 @@ fn eqlIgnoringCase(a: []const u8, b: []const u8) bool {
 /// the form row it was reached through, if any.
 fn tierReason(a: std.mem.Allocator, tier: SearchTier, form: ?[]const u8) !?[]const u8 {
     const edits: ?[]const u8 = switch (tier) {
-        .exact, .deinflected, .prefix => null,
+        .exact, .deinflected, .prefix, .stem => null,
         .one_edit => "1 edit",
         .two_edits => "2 edits",
     };
@@ -2288,14 +2319,23 @@ const Search = struct {
         };
         defer self.queried = sub.queried;
         const part = word[start..end];
+        // A capitalized compound's later parts are lower case only because
+        // they're inside it: there, the capitalized spelling (Deckel) is
+        // the one as written, and the lower-case one (deckel, of deckeln)
+        // the step away.
+        const capitalized_inside = start > 0 and !startsLowerCase(word);
         for (try latin.variants(self.scratch, self.language, part)) |v| {
             sub.variant_steps = v.steps;
+            if (capitalized_inside) sub.variant_steps = if (startsLowerCase(v.text)) 1 else 0;
             try sub.collect(v.text);
             if (kind == .head) continue;
             for (compound_links) |link| {
                 if (link.strip.len > 0) {
                     if (!std.mem.endsWith(u8, v.text, link.strip)) continue;
-                    if (v.text.len - link.strip.len < 2) continue;
+                    // What's left must be a part on its own: "Id" isn't
+                    // "Ide" with a linking -e-.
+                    const left = v.text[0 .. v.text.len - link.strip.len];
+                    if ((std.unicode.utf8CountCodepoints(left) catch left.len) < compound_min_part) continue;
                 }
                 const stem = v.text[0 .. v.text.len - link.strip.len];
                 const form = try std.mem.concat(self.scratch, u8, &.{ stem, link.add });
@@ -2304,7 +2344,56 @@ const Search = struct {
                 try sub.collectWith(form, chain);
             }
         }
-        return sub.best.values();
+
+        // Only plausible routes: a short part is a word as written, and a
+        // longer one takes few steps to reach. Anything more is how
+        // "beeideter" came out as bee·ide·ter, "ter" a subjunctive of
+        // amtshandeln declined.
+        const length = std.unicode.utf8CountCodepoints(part) catch part.len;
+        const most = maxPartSteps(kind, length);
+        var plausible: std.ArrayList(Candidate) = .empty;
+        for (sub.best.values()) |c| {
+            if (c.chain.len <= most) try plausible.append(self.scratch, c);
+        }
+        return plausible.items;
+    }
+
+    /// How many steps (deinflection rules, form rows, a linking element)
+    /// a compound's part of `length` codepoints may take to reach a
+    /// dictionary word. A part of `compound_min_part` takes none: three
+    /// letters deinflected or stripped are too often some other word's
+    /// stray form. A modifier is a bare stem, so one step (its linking
+    /// element, or a plural form like Kinder-) at most; the head carries
+    /// the compound's own ending, so two once it's long enough to (a
+    /// participle declined, as in "laut·kläffende").
+    fn maxPartSteps(kind: PartKind, length: usize) usize {
+        if (length <= compound_min_part) return 0;
+        return switch (kind) {
+            .modifier => 1,
+            .head => if (length <= compound_min_part + 1) 1 else 2,
+        };
+    }
+
+    /// The last resort for a German word nothing was found for: the
+    /// dictionary's words that start with its stem (`germanStem`), up to
+    /// `max_stem_guesses`, shortest first, each offered as covering the
+    /// whole word with "same stem beeid-" as the reason. A form row's
+    /// lemma stands in for it.
+    fn sameStem(self: *Search, word: []const u8) !void {
+        const stem = (try germanStem(self.scratch, word)) orelse return;
+        const reason = try std.fmt.allocPrint(self.scratch, "same stem {s}-", .{stem});
+        const chain = try self.scratch.alloc([]const u8, 1);
+        chain[0] = reason;
+        for (try stemEntries(self.scratch, self.dict, stem, max_stem_guesses)) |entry| {
+            try self.offer(.{
+                .entry = entry,
+                .source_len = word.len,
+                // Below anything found another way.
+                .variant_steps = std.math.maxInt(u8),
+                .exact = false,
+                .chain = chain,
+            });
+        }
     }
 
     /// German's separated prefix: when the clause the first word of
@@ -2345,6 +2434,76 @@ const Search = struct {
         }
     }
 };
+
+/// How many guesses `Search.sameStem` offers.
+const max_stem_guesses: usize = 6;
+
+/// The shortest stem `germanStem` returns, in codepoints: shorter ones
+/// start too many unrelated words.
+const min_stem_codepoints: usize = 4;
+
+/// German inflectional endings, longest first, that `germanStem` takes
+/// off: adjective endings on a participle (-eter, -ender), the verb's own
+/// (-et, -en, -st), and the adjective's and noun's (-er, -es, -e).
+const german_stem_endings = [_][]const u8{
+    "enden", "ender", "endes", "endem", "ende", "eten", "eter", "etes", "etem", "ete", "end",
+    "est",   "ten",   "ter",   "tes",   "tem",  "et",   "te",   "en",   "er",   "es",  "em",
+    "st",    "e",     "t",     "n",     "s",
+};
+
+/// `word` in lower case with its inflectional ending off
+/// (`german_stem_endings`): "beeideter", "beeidet" and "beeiden" are all
+/// "beeid". Null when what's left is shorter than `min_stem_codepoints`,
+/// or `word` has anything but letters. Owned by `a`.
+pub fn germanStem(a: std.mem.Allocator, word: []const u8) !?[]const u8 {
+    var lower: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < word.len) {
+        const d = lang.decodeAt(word, i);
+        i += d.len;
+        if (lang.isIgnorable(d.cp)) continue;
+        if (!lang.isLatinLetter(d.cp)) return null;
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(lang.foldCase(d.cp), &buf) catch return null;
+        try lower.appendSlice(a, buf[0..n]);
+    }
+    const ending = for (german_stem_endings) |e| {
+        if (std.mem.endsWith(u8, lower.items, e)) break e;
+    } else "";
+    const stem = lower.items[0 .. lower.items.len - ending.len];
+    if ((std.unicode.utf8CountCodepoints(stem) catch 0) < min_stem_codepoints) return null;
+    return stem;
+}
+
+/// Up to `limit` lemmas whose spelling starts with `stem` (folded), the
+/// shortest spellings first; a form row (beeidigt) gives its lemma
+/// (beeidigen). Entries owned by `a`.
+fn stemEntries(a: std.mem.Allocator, dict: *Dict, stem: []const u8, limit: usize) ![]const Entry {
+    const index = try loadFoldIndex(dict);
+    const folded = try fold_mod.fold(a, stem);
+    var seen: std.AutoArrayHashMapUnmanaged(i64, Entry) = .empty;
+    // Spellings, not entries: one lemma has many forms under its stem.
+    for (try fuzzy.prefixMatches(a, index, folded, limit * 16)) |spelling| {
+        if (seen.count() >= limit) break;
+        for (try foldEntryIds(a, dict, index.get(spelling))) |id| {
+            const row = (try queryEntry(a, dict, id)) orelse continue;
+            if (row.redirects.len == 0) {
+                if (row.glossary.len > 0) try seen.put(a, row.id, row);
+                continue;
+            }
+            for (row.redirects) |rd| {
+                const lemmas = (try queryTerm(a, dict, rd.lemma)) orelse continue;
+                for (lemmas) |lemma| {
+                    if (lemma.redirects.len > 0 or lemma.glossary.len == 0) continue;
+                    if (!std.mem.eql(u8, lemma.term, rd.lemma)) continue;
+                    try seen.put(a, lemma.id, lemma);
+                }
+            }
+        }
+    }
+    const out = seen.values();
+    return out[0..@min(out.len, limit)];
+}
 
 /// Whether `word`'s first letter is lower case.
 fn startsLowerCase(word: []const u8) bool {
