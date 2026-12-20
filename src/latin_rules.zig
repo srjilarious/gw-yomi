@@ -12,10 +12,15 @@
 //! language (`ext/js/language/{de,fr,es}/*-transforms.js`, GPL-3.0):
 //!
 //! - **German:** the regular past participle (ge-...-t), with a separable
-//!   prefix (aufgemacht), the zu-infinitive (anzufangen), -ung/-bar/-heit
-//!   derivations and the un- negative. The separated prefix itself
-//!   ("fängt ... an") isn't a rule: `dict.lookupIn` looks for it at the
-//!   end of the clause.
+//!   prefix (aufgemacht) or an inseparable one and no ge- (beeidet,
+//!   verkauft), -ieren verbs (studiert), the present participle
+//!   (kläffend), the zu-infinitive (anzufangen), -ung/-bar/-heit
+//!   derivations and the un- negative. Then the adjective endings on top
+//!   of any of those: Wiktionary has a row for "schönen", but none for a
+//!   participle used as an adjective ("kläffende Hunde", "beeideter
+//!   Zeuge"), nor for most comparatives and superlatives declined. The
+//!   separated prefix itself ("fängt ... an") isn't a rule:
+//!   `dict.lookupIn` looks for it at the end of the clause.
 //! - **French:** plural and feminine endings, and the past participle,
 //!   for the words Wiktionary has no form row for.
 //! - **Spanish:** plural and feminine endings, participles, and the
@@ -42,6 +47,7 @@ fn prefixed(p_in: []const u8, p_out: []const u8, in: []const u8, out: []const u8
 }
 
 const adj_or_n = cond.pos_adj.unionWith(cond.pos_n);
+const adj_or_v = cond.pos_adj.unionWith(cond.pos_v);
 
 // ─── German ──────────────────────────────────────────────────────────
 
@@ -57,24 +63,64 @@ pub const german_separable_prefixes = [_][]const u8{
     "weiter",    "wieder",    "zu",     "zurecht", "zurück",      "zusammen",
 };
 
+/// The verb prefixes that never separate, so their past participle has
+/// no ge- (beeidet, verkauft, zerbrochen).
+pub const german_inseparable_prefixes = [_][]const u8{
+    "be", "emp", "ent", "er", "ge", "miss", "ver", "zer",
+};
+
+/// How German's rules chain, outermost first:
+///
+///   kläffende   as written: anything
+///   -> kläffend  declined, -e -> adjective or verb form
+///   -> kläffen   present participle -> verb
+///
+/// The declension endings come off the text as written only (an empty
+/// `conditions_in`): an adjective takes one ending, at the very end.
+/// What's left is an adjective *or a verb form*, because a participle's
+/// own Wiktionary row ("gefangen", "beeidet") is tagged as a form of the
+/// verb, and following it is how a strong participle like "gefangene"
+/// reaches fangen. The participle, comparative, superlative, un- and
+/// -bar rules then take that adjective in.
 pub const german = blk: {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(200_000);
     var rules: []const Rule = &.{
+        suffix("e", "", cond.none, adj_or_v, "declined"),
+        suffix("en", "", cond.none, adj_or_v, "declined"),
+        suffix("em", "", cond.none, adj_or_v, "declined"),
+        suffix("er", "", cond.none, adj_or_v, "declined"),
+        suffix("es", "", cond.none, adj_or_v, "declined"),
+        suffix("er", "", cond.pos_adj, cond.pos_adj, "comparative"),
+        suffix("st", "", cond.pos_adj, cond.pos_adj, "superlative"),
+        suffix("est", "", cond.pos_adj, cond.pos_adj, "superlative"),
+        suffix("end", "en", adj_or_v, cond.pos_v, "present participle"),
+        suffix("elnd", "eln", adj_or_v, cond.pos_v, "present participle"),
+        suffix("ernd", "ern", adj_or_v, cond.pos_v, "present participle"),
+        suffix("iert", "ieren", adj_or_v, cond.pos_v, "past participle"),
         suffix("ung", "en", cond.none, cond.pos_v, "nominalization"),
         suffix("lung", "eln", cond.none, cond.pos_v, "nominalization"),
         suffix("rung", "rn", cond.none, cond.pos_v, "nominalization"),
         suffix("bar", "en", cond.pos_adj, cond.pos_v, "-bar"),
         suffix("bar", "n", cond.pos_adj, cond.pos_v, "-bar"),
-        prefixed("un", "", "", "", cond.none, cond.pos_adj, "negative"),
-        prefixed("ge", "", "t", "en", cond.none, cond.pos_v, "past participle"),
-        prefixed("ge", "", "t", "n", cond.none, cond.pos_v, "past participle"),
+        prefixed("un", "", "", "", cond.pos_adj, cond.pos_adj, "negative"),
+        prefixed("ge", "", "t", "en", adj_or_v, cond.pos_v, "past participle"),
+        prefixed("ge", "", "et", "en", adj_or_v, cond.pos_v, "past participle"),
+        prefixed("ge", "", "t", "n", adj_or_v, cond.pos_v, "past participle"),
         suffix("heit", "", cond.pos_n, adj_or_n, "-heit"),
         suffix("keit", "", cond.pos_n, adj_or_n, "-keit"),
     };
+    for (german_inseparable_prefixes) |p| {
+        rules = rules ++ &[_]Rule{
+            prefixed(p, p, "t", "en", adj_or_v, cond.pos_v, "past participle"),
+            prefixed(p, p, "et", "en", adj_or_v, cond.pos_v, "past participle"),
+            prefixed(p, p, "t", "n", adj_or_v, cond.pos_v, "past participle"),
+        };
+    }
     for (german_separable_prefixes) |p| {
         rules = rules ++ &[_]Rule{
-            prefixed(p ++ "ge", p, "t", "en", cond.none, cond.pos_v, "past participle"),
-            prefixed(p ++ "ge", p, "t", "n", cond.none, cond.pos_v, "past participle"),
+            prefixed(p ++ "ge", p, "t", "en", adj_or_v, cond.pos_v, "past participle"),
+            prefixed(p ++ "ge", p, "et", "en", adj_or_v, cond.pos_v, "past participle"),
+            prefixed(p ++ "ge", p, "t", "n", adj_or_v, cond.pos_v, "past participle"),
             prefixed(p ++ "zu", p, "", "", cond.none, cond.pos_v, "zu-infinitive"),
         };
     }

@@ -151,7 +151,19 @@ const de_bank =
     \\ ["anfangen","","v strong","v",0,["to begin"],0,""],
     \\ ["machen","","v weak","v",0,["to make"],0,""],
     \\ ["aufmachen","","v weak","v",0,["to open"],0,""],
-    \\ ["schön","","adj","adj",0,["beautiful"],0,""]]
+    \\ ["schön","","adj","adj",0,["beautiful"],0,""],
+    \\ ["schönen","","non-lemma","adj",0,[["schön",["weak dative singular"]]],0,""],
+    \\ ["bekannt","","adj","adj",0,["known"],0,""],
+    \\ ["kläffen","","v weak","v",0,["to yap"],0,""],
+    \\ ["lächeln","","v weak","v",0,["to smile"],0,""],
+    \\ ["beeiden","","v weak","v",0,["to swear to"],0,""],
+    \\ ["verkaufen","","v weak","v",0,["to sell"],0,""],
+    \\ ["arbeiten","","v weak","v",0,["to work"],0,""],
+    \\ ["studieren","","v weak","v",0,["to study"],0,""],
+    \\ ["gefangen","","non-lemma","v",0,[["fangen",["past participle"]]],0,""],
+    \\ ["Hund","","n masc strong","n",0,["dog"],0,""],
+    \\ ["Hunde","","non-lemma","n",0,[["Hund",["nominative plural"]]],0,""],
+    \\ ["Ende","","n neut strong","n",0,["end"],0,""]]
 ;
 
 pub fn dictReadsAWiktionaryEntryTest(_: std.Io, alloc: std.mem.Allocator) !void {
@@ -201,6 +213,52 @@ pub fn dictDeinflectsGermanParticiplesAndPrefixesTest(_: std.Io, alloc: std.mem.
     }
 }
 
+pub fn dictDeinflectsGermanDeclinedAdjectivesAndParticiplesTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
+    defer d.deinit();
+    const cases = [_]struct { text: []const u8, term: []const u8, reason: []const u8 }{
+        // A participle used as an adjective: the ending, then the participle.
+        .{ .text = "kläffende Hunde", .term = "kläffen", .reason = "present participle, declined" },
+        .{ .text = "lächelnden", .term = "lächeln", .reason = "present participle, declined" },
+        .{ .text = "beeideter", .term = "beeiden", .reason = "past participle, declined" },
+        .{ .text = "verkaufte", .term = "verkaufen", .reason = "past participle, declined" },
+        .{ .text = "gearbeitete", .term = "arbeiten", .reason = "past participle, declined" },
+        .{ .text = "studierten", .term = "studieren", .reason = "past participle, declined" },
+        .{ .text = "aufgemachte", .term = "aufmachen", .reason = "past participle, declined" },
+        // A strong participle's own form row, reached through the ending.
+        .{ .text = "gefangene", .term = "fangen", .reason = "past participle, declined" },
+        // Plain adjectives: the ending, a comparative or superlative under
+        // it, and un- under that.
+        .{ .text = "bekanntes", .term = "bekannt", .reason = "declined" },
+        .{ .text = "schöneren", .term = "schön", .reason = "comparative, declined" },
+        .{ .text = "schönste", .term = "schön", .reason = "superlative, declined" },
+        .{ .text = "unbekannte", .term = "bekannt", .reason = "negative, declined" },
+        // Wiktionary's own form row wins over the rule: one step either
+        // way, and the row is the dictionary's word for it.
+        .{ .text = "schönen", .term = "schön", .reason = "weak dative singular" },
+    };
+    for (cases) |c| {
+        const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, c.text, .{})) orelse {
+            std.debug.print("not found: {s}\n", .{c.text});
+            return error.NotFound;
+        };
+        defer m.deinit(alloc);
+        try testz.expectEqualStr(m.hits[0].entry.term, c.term);
+        try testz.expectEqualStr(m.hits[0].reason.?, c.reason);
+    }
+}
+
+pub fn dictDoesNotDeclineANounTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
+    defer d.deinit();
+    // "Hunde" is Hund through its form row only: the declension rule's
+    // adjective-or-verb doesn't accept the noun's row.
+    const m = (try dict.lookupIn(alloc, &d, null, .rank, .de, "Hunde", .{})).?;
+    defer m.deinit(alloc);
+    try testz.expectEqual(m.hits.len, 1);
+    try testz.expectEqualStr(m.hits[0].reason.?, "nominative plural");
+}
+
 pub fn dictFindsAGermanSeparatedPrefixTest(_: std.Io, alloc: std.mem.Allocator) !void {
     var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
     defer d.deinit();
@@ -238,7 +296,9 @@ const de_compound_bank =
     \\ ["Samt","","n","n",0,["velvet"],0,""],
     \\ ["Schule","","n","n",0,["school"],0,""],
     \\ ["Buch","","n","n",0,["book"],0,""],
-    \\ ["Schulbuch","","n","n",0,["school book"],0,""]]
+    \\ ["Schulbuch","","n","n",0,["school book"],0,""],
+    \\ ["Himmel","","n","n",0,["sky"],0,""],
+    \\ ["blau","","adj","adj",0,["blue"],0,""]]
 ;
 
 pub fn dictSplitsAGermanCompoundHeadFirstTest(_: std.Io, alloc: std.mem.Allocator) !void {
@@ -277,6 +337,19 @@ pub fn dictSplitsAGermanCompoundAtItsLinkingElementTest(_: std.Io, alloc: std.me
     defer school.deinit(alloc);
     try testz.expectEqualStr(school.hits[1].entry.term, "Schule");
     try testz.expectEqualStr(school.hits[1].reason.?, "compound stem, in compound Schul\u{00B7}amt");
+}
+
+pub fn dictSplitsALowerCaseGermanCompoundOnlyAtANonNounHeadTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_compound_bank}, &.{}, null);
+    defer d.deinit();
+    // Lower case, so not a noun: the adjective heads it.
+    const sky = (try dict.lookupIn(alloc, &d, null, .rank, .de, "himmelblau", .{})).?;
+    defer sky.deinit(alloc);
+    try testz.expectEqualStr(sky.hits[0].entry.term, "blau");
+    try testz.expectEqualStr(sky.hits[1].entry.term, "Himmel");
+
+    // Lower case with only a noun to head it: no split.
+    try testz.expectTrue((try dict.lookupIn(alloc, &d, null, .rank, .de, "arbeitsamt", .{})) == null);
 }
 
 pub fn dictLooksUpAWholeGermanCompoundFirstTest(_: std.Io, alloc: std.mem.Allocator) !void {
@@ -443,10 +516,11 @@ pub fn learnScanInSplitsGermanIntoWordsTest(_: std.Io, alloc: std.mem.Allocator)
     const text = "Er fängt im schönen Haus an.";
     const tokens = try learn.scanIn(alloc, &d, null, .rank, .de, text);
     defer learn.freeTokens(alloc, tokens);
-    // "Er", "im", "schönen" aren't in this little dictionary; "an" isn't
+    // "Er" and "im" aren't in this little dictionary; "an" isn't
     // swallowed by "fängt".
-    try testz.expectEqual(tokens.len, 2);
+    try testz.expectEqual(tokens.len, 3);
     try testz.expectEqualStr(tokens[0].key, "vocab:fangen");
     try testz.expectEqualStr(text[tokens[0].start..][0..tokens[0].len], "fängt");
-    try testz.expectEqualStr(tokens[1].key, "vocab:Haus");
+    try testz.expectEqualStr(tokens[1].key, "vocab:schön");
+    try testz.expectEqualStr(tokens[2].key, "vocab:Haus");
 }

@@ -1864,6 +1864,12 @@ const Search = struct {
     /// modifier: Haustür·schlüssel over Haus·türschlüssel, and Arbeits·amt
     /// over Arbeit·samt.
     ///
+    /// **The head's part of speech.** The head decides what the compound
+    /// is, and German capitalizes every noun, so a word written in lower
+    /// case isn't a noun compound: its head must be a verb, adjective or
+    /// adverb (himmel·blau, not kläff·ende as Kläffen + Ende). A word
+    /// written capitalized may be either, since it can start a sentence.
+    ///
     /// **The order.** A part's hits cover up to its own end
     /// (`source_len`), so the longest-source rule ranks the head first,
     /// then the modifiers from right to left: the head decides what the
@@ -1881,6 +1887,7 @@ const Search = struct {
         try bounds.append(self.scratch, word.len);
         const n = bounds.items.len - 1;
         if (n < 2 * compound_min_part or n > compound_max_codepoints) return;
+        const noun_head_allowed = !startsLowerCase(word);
 
         // Modifier parts: `parts[j]` is the fewest modifiers covering the
         // first `j` codepoints, null when nothing does, and `from[j]`
@@ -1916,7 +1923,8 @@ const Search = struct {
         while (t >= compound_min_part) : (t -= 1) {
             const modifiers = parts[t] orelse continue;
             if (modifiers + 1 >= best_parts) continue;
-            const got = try self.partCandidates(word, bounds.items[t], word.len, .head);
+            const all = try self.partCandidates(word, bounds.items[t], word.len, .head);
+            const got = if (noun_head_allowed) all else try self.notNouns(all);
             if (got.len == 0) continue;
             best_parts = modifiers + 1;
             head_start = t;
@@ -1942,6 +1950,20 @@ const Search = struct {
         try self.offerPart(head, label.items);
         at = head_start;
         while (at > 0) : (at = from[at]) try self.offerPart(found[at].?, label.items);
+    }
+
+    /// The `candidates` that are a verb, adjective or adverb: what can
+    /// head a compound written in lower case. A noun, a name and an
+    /// untagged row can't. Owned by the scratch.
+    fn notNouns(self: *Search, candidates: []const Candidate) ![]const Candidate {
+        const allowed = cond.pos_v.unionWith(cond.pos_adj).unionWith(cond.pos_adv);
+        var out: std.ArrayList(Candidate) = .empty;
+        for (candidates) |c| {
+            const conditions = conditionsForRulesIn(self.language, c.entry.rules);
+            if (conditions.intersectWith(allowed).count() == 0) continue;
+            try out.append(self.scratch, c);
+        }
+        return out.items;
     }
 
     /// `candidates` offered with `label` as their outermost reason.
@@ -2032,6 +2054,13 @@ const Search = struct {
         }
     }
 };
+
+/// Whether `word`'s first letter is lower case.
+fn startsLowerCase(word: []const u8) bool {
+    if (word.len == 0) return false;
+    const cp = lang.decodeAt(word, 0).cp;
+    return lang.upperCase(cp) != cp;
+}
 
 /// The shortest part of a German compound `Search.compoundParts` splits
 /// off, in codepoints: "Amt", "Tür" and "Eis" are words, but most
