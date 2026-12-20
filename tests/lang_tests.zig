@@ -402,6 +402,91 @@ const es_bank =
     \\ ["lápiz","","n masc","n",0,["pencil"],0,""]]
 ;
 
+const es_more_bank =
+    \\[["rápido","","adj","adj",0,["fast"],0,""],
+    \\ ["fácil","","adj","adj",0,["easy"],0,""],
+    \\ ["poco","","adj","adj",0,["little"],0,""],
+    \\ ["largo","","adj","adj",0,["long"],0,""],
+    \\ ["perro","","n masc","n",0,["dog"],0,""],
+    \\ ["casa","","n fem","n",0,["house"],0,""],
+    \\ ["café","","n masc","n",0,["coffee"],0,""],
+    \\ ["papel","","n masc","n",0,["paper"],0,""],
+    \\ ["amigo","","n masc","n",0,["friend"],0,""],
+    \\ ["ahora","","adv","adv",0,["now"],0,""]]
+;
+
+pub fn dictDeinflectsSpanishDiminutivesSuperlativesAndAdverbsTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{es_more_bank}, &.{}, null);
+    defer d.deinit();
+    const cases = [_]struct { text: []const u8, term: []const u8, reason: []const u8 }{
+        .{ .text = "perrito", .term = "perro", .reason = "diminutive" },
+        .{ .text = "perritos", .term = "perro", .reason = "diminutive, plural" },
+        .{ .text = "casita", .term = "casa", .reason = "diminutive" },
+        .{ .text = "papelito", .term = "papel", .reason = "diminutive" },
+        .{ .text = "amiguito", .term = "amigo", .reason = "diminutive" },
+        .{ .text = "poquito", .term = "poco", .reason = "diminutive" },
+        .{ .text = "ahorita", .term = "ahora", .reason = "diminutive" },
+        // The stress mark the rule can't put back: matched without it.
+        .{ .text = "cafecito", .term = "café", .reason = "diminutive" },
+        .{ .text = "rapidísimo", .term = "rápido", .reason = "-ísimo" },
+        .{ .text = "rapidísimas", .term = "rápido", .reason = "-ísimo, feminine, plural" },
+        .{ .text = "facilísimo", .term = "fácil", .reason = "-ísimo" },
+        .{ .text = "larguísimo", .term = "largo", .reason = "-ísimo" },
+        .{ .text = "rápidamente", .term = "rápido", .reason = "feminine, -mente" },
+        .{ .text = "fácilmente", .term = "fácil", .reason = "-mente" },
+    };
+    for (cases) |c| {
+        const m = (try dict.lookupIn(alloc, &d, null, .rank, .es, c.text, .{})) orelse {
+            std.debug.print("not found: {s}\n", .{c.text});
+            return error.NotFound;
+        };
+        defer m.deinit(alloc);
+        testz.expectEqualStr(m.hits[0].entry.term, c.term) catch |err| {
+            std.debug.print("{s}\n", .{c.text});
+            return err;
+        };
+        testz.expectEqualStr(m.hits[0].reason.?, c.reason) catch |err| {
+            std.debug.print("{s}\n", .{c.text});
+            return err;
+        };
+    }
+}
+
+const fr_more_bank =
+    \\[["lent","","adj","adj",0,["slow"],0,""],
+    \\ ["vrai","","adj","adj",0,["true"],0,""],
+    \\ ["courant","","adj","adj",0,["current, fluent"],0,""],
+    \\ ["évident","","adj","adj",0,["obvious"],0,""],
+    \\ ["manger","","v","v",0,["to eat"],0,""]]
+;
+
+pub fn dictDeinflectsFrenchAdverbsAndAgreedParticiplesTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{fr_more_bank}, &.{}, null);
+    defer d.deinit();
+    const cases = [_]struct { text: []const u8, term: []const u8, reason: []const u8 }{
+        .{ .text = "lentement", .term = "lent", .reason = "feminine, -ment" },
+        .{ .text = "vraiment", .term = "vrai", .reason = "-ment" },
+        .{ .text = "couramment", .term = "courant", .reason = "-ment" },
+        .{ .text = "évidemment", .term = "évident", .reason = "-ment" },
+        .{ .text = "mangées", .term = "manger", .reason = "past participle, feminine, plural" },
+    };
+    for (cases) |c| {
+        const m = (try dict.lookupIn(alloc, &d, null, .rank, .fr, c.text, .{})) orelse {
+            std.debug.print("not found: {s}\n", .{c.text});
+            return error.NotFound;
+        };
+        defer m.deinit(alloc);
+        testz.expectEqualStr(m.hits[0].entry.term, c.term) catch |err| {
+            std.debug.print("{s}\n", .{c.text});
+            return err;
+        };
+        testz.expectEqualStr(m.hits[0].reason.?, c.reason) catch |err| {
+            std.debug.print("{s}\n", .{c.text});
+            return err;
+        };
+    }
+}
+
 pub fn dictStripsSpanishAttachedPronounsTest(_: std.Io, alloc: std.mem.Allocator) !void {
     var d = try dict.openMemory(alloc, &.{es_bank}, &.{}, null);
     defer d.deinit();

@@ -22,11 +22,16 @@
 //!   separated prefix itself ("fängt ... an") isn't a rule:
 //!   `dict.lookupIn` looks for it at the end of the clause.
 //! - **French:** plural and feminine endings, and the past participle,
-//!   for the words Wiktionary has no form row for.
-//! - **Spanish:** plural and feminine endings, participles, and the
-//!   pronouns attached to an infinitive, gerund or imperative
-//!   (comérselo, pídeselo); `latin.variants` takes the stress mark back
-//!   off the stem that leaves behind.
+//!   for the words Wiktionary has no form row for, and -ment adverbs
+//!   (lentement, couramment, évidemment).
+//! - **Spanish:** plural and feminine endings, participles, the pronouns
+//!   attached to an infinitive, gerund or imperative (comérselo,
+//!   pídeselo; `latin.variants` takes the stress mark back off the stem
+//!   that leaves behind), diminutives (perrito, cafecito, poquito),
+//!   -ísimo superlatives and -mente adverbs. A diminutive or superlative
+//!   can lose the base word's stress mark (rápido, rapidísimo), so a form
+//!   a Spanish rule makes is also matched with its accents ignored
+//!   (`dict.Search.queryForm`).
 //!
 //! Conditions are the coarse parts of speech the dictionaries tag rows
 //! with (`dict.cond.pos_*`).
@@ -48,6 +53,10 @@ fn prefixed(p_in: []const u8, p_out: []const u8, in: []const u8, out: []const u8
 
 const adj_or_n = cond.pos_adj.unionWith(cond.pos_n);
 const adj_or_v = cond.pos_adj.unionWith(cond.pos_v);
+/// What a Spanish diminutive can be made on, and be: a noun or adjective,
+/// or an adverb (ahorita).
+const dim_in = adj_or_n.unionWith(cond.pos_adv);
+const dim_out = dim_in;
 
 // ─── German ──────────────────────────────────────────────────────────
 
@@ -146,6 +155,12 @@ pub const french = [_]Rule{
     suffix("u", "re", cond.pos_adj, cond.pos_v, "past participle"),
     suffix("ant", "er", cond.none, cond.pos_v, "present participle"),
     suffix("issant", "ir", cond.none, cond.pos_v, "present participle"),
+    // The adverb is made on the feminine (lente-ment), which the
+    // feminine rule then takes back to lent; -amment and -emment stand
+    // for -ant and -ent.
+    suffix("ment", "", cond.none, cond.pos_adj, "-ment"),
+    suffix("amment", "ant", cond.none, cond.pos_adj, "-ment"),
+    suffix("emment", "ent", cond.none, cond.pos_adj, "-ment"),
 };
 
 // ─── Spanish ─────────────────────────────────────────────────────────
@@ -192,6 +207,29 @@ pub const spanish = blk: {
         suffix("arse", "ar", cond.pos_v, cond.pos_v, "reflexive"),
         suffix("erse", "er", cond.pos_v, cond.pos_v, "reflexive"),
         suffix("irse", "ir", cond.pos_v, cond.pos_v, "reflexive"),
+        // The adverb is made on the feminine (rápida-mente).
+        suffix("mente", "", cond.none, cond.pos_adj, "-mente"),
+        // Superlatives: rapid-ísimo is rápido, fácil-ísimo fácil,
+        // poqu-ísimo poco, larg-u-ísimo largo. The feminine and plural
+        // come off first, by the rules above.
+        suffix("ísimo", "o", cond.pos_adj, cond.pos_adj, "-ísimo"),
+        suffix("ísimo", "", cond.pos_adj, cond.pos_adj, "-ísimo"),
+        suffix("quísimo", "co", cond.pos_adj, cond.pos_adj, "-ísimo"),
+        suffix("guísimo", "go", cond.pos_adj, cond.pos_adj, "-ísimo"),
+        // Diminutives: perr-ito is perro, cas-ita casa, papel-ito papel,
+        // café-cito café, poqu-ito poco, amigu-ito amigo, -illo the
+        // same. An adverb takes them too (ahorita).
+        suffix("ito", "o", dim_in, dim_out, "diminutive"),
+        suffix("ita", "a", dim_in, dim_out, "diminutive"),
+        suffix("ito", "", dim_in, dim_out, "diminutive"),
+        suffix("cito", "", dim_in, dim_out, "diminutive"),
+        suffix("cita", "", dim_in, dim_out, "diminutive"),
+        suffix("quito", "co", dim_in, dim_out, "diminutive"),
+        suffix("quita", "ca", dim_in, dim_out, "diminutive"),
+        suffix("guito", "go", dim_in, dim_out, "diminutive"),
+        suffix("guita", "ga", dim_in, dim_out, "diminutive"),
+        suffix("illo", "o", dim_in, dim_out, "diminutive"),
+        suffix("illa", "a", dim_in, dim_out, "diminutive"),
     };
     for (spanish_clitics) |c| {
         rules = rules ++ &[_]Rule{suffix(c, "", cond.none, cond.pos_v, "attached pronoun")};

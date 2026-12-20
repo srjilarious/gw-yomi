@@ -1675,21 +1675,30 @@ pub const SearchOptions = struct {
     /// Also offer the words a few edits from the query
     /// (`fuzzy.maxDistanceFor`).
     typos: bool = true,
+    /// Also look the query up as text, deinflected (`lookupIn`), and
+    /// offer the words that cover all of it.
+    deinflect: bool = true,
 };
 
 /// How a `search` hit's spelling relates to the query, best first.
-const SearchTier = enum(u8) { exact, prefix, one_edit, two_edits };
+const SearchTier = enum(u8) { exact, deinflected, prefix, one_edit, two_edits };
 
 /// The dictionary searched for what the reader typed, rather than looked
 /// up from text: `query` folded (`fold.zig`) and matched against every
 /// headword and reading the same way, so case, umlauts typed as ae/oe/ue,
-/// accents and katakana don't matter. Nothing is deinflected -- the point
-/// is to see what's in the dictionary near a spelling the rules don't
-/// reach. Hits come in tiers, each by frequency within it:
+/// accents and katakana don't matter. Hits come in tiers:
 ///
 /// 1. the query's own spelling;
-/// 2. the words it's the start of, shortest first (`prefix`);
-/// 3. the words one edit from it, then two (`typos`).
+/// 2. what a lookup of the query as text finds covering all of it,
+///    deinflected through `language`'s rules (`deinflect`), with the
+///    rules as the reason -- so a search is never worse than tapping the
+///    word;
+/// 3. the words it's the start of, shortest first (`prefix`);
+/// 4. the words one edit from it, then two (`typos`).
+///
+/// Within a tier, an entry spelled exactly as typed (case aside) comes
+/// first -- "año" puts año before ano, "ano" the other way round -- then
+/// the more frequent.
 ///
 /// A form row (Häuser) is shown as its lemma, with the form and its
 /// grammar as the reason ("Häuser: nominative plural"); a typo hit's
@@ -1703,6 +1712,7 @@ pub fn search(
     dict: *Dict,
     freq: ?*Dict,
     order: FrequencyOrder,
+    language: Language,
     query: []const u8,
     options: SearchOptions,
 ) !?Match {
@@ -1710,7 +1720,8 @@ pub fn search(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const q = try fold_mod.fold(a, std.mem.trim(u8, try latin.cleanUp(a, query), " "));
+    const typed = std.mem.trim(u8, try latin.cleanUp(a, query), " ");
+    const q = try fold_mod.fold(a, typed);
     if (q.len == 0 or options.limit == 0) return null;
     const index = try loadFoldIndex(dict);
 
@@ -1739,10 +1750,16 @@ pub fn search(
 
     // Their entries, a form row's lemma in its place; the best tier wins
     // for an entry reached twice.
-    const Found = struct { entry: Entry, tier: SearchTier, reason: ?[]const u8, frequency: ?i64 = null, frequency_display: []const u8 = "" };
+    const Found = struct { entry: Entry, tier: SearchTier, reason: ?[]const u8, as_typed: bool = false, frequency: ?i64 = null, frequency_display: []const u8 = "" };
     var found: std.AutoArrayHashMapUnmanaged(i64, Found) = .empty;
     var tier_done: ?SearchTier = null;
+    // After the exact spelling, before everything else.
+    var deinflected = !options.deinflect;
     for (picks.items) |pick| {
+        if (!deinflected and pick.tier != .exact) {
+            deinflected = true;
+            try addDeinflected(a, dict, language, typed, &found);
+        }
         // Stop at a tier boundary once there are enough.
         if (tier_done) |t| if (t != pick.tier and found.count() >= options.limit) break;
         tier_done = pick.tier;
@@ -1769,9 +1786,11 @@ pub fn search(
             }
         }
     }
+    if (!deinflected) try addDeinflected(a, dict, language, typed, &found);
     if (found.count() == 0) return null;
 
     const all = found.values();
+    for (all) |*c| c.as_typed = eqlIgnoringCase(c.entry.term, typed) or eqlIgnoringCase(c.entry.reading, typed);
     if (freq) |f| {
         for (all) |*c| {
             if (frequencyFor(f, order, c.entry.term, c.entry.reading)) |got| {
@@ -1784,6 +1803,7 @@ pub fn search(
         order: FrequencyOrder,
         fn less(ctx: @This(), x: Found, y: Found) bool {
             if (x.tier != y.tier) return @intFromEnum(x.tier) < @intFromEnum(y.tier);
+            if (x.as_typed != y.as_typed) return x.as_typed;
             if (x.frequency) |xf| {
                 if (y.frequency) |yf| {
                     if (xf != yf) return ctx.order.moreCommon(xf, yf);
@@ -1829,11 +1849,41 @@ pub fn search(
     return .{ .hits = owned, .groups = try groupHits(alloc, owned) };
 }
 
+/// `search`'s second tier: `typed` looked up as text in `language`, the
+/// way a tap on it would be, and every hit that covers all of it added
+/// to `found` (unless an earlier tier has it) with its deinflection as
+/// the reason. A compound's parts don't cover the whole word, so they're
+/// left out.
+fn addDeinflected(a: std.mem.Allocator, dict: *Dict, language: Language, typed: []const u8, found: anytype) !void {
+    const m = (try lookupIn(a, dict, null, .rank, language, typed, .{ .separable = false, .compounds = false })) orelse return;
+    for (m.hits) |hit| {
+        if (hit.source_start != 0 or hit.source_len != typed.len) continue;
+        if (hit.entry.glossary.len == 0) continue;
+        const gop = try found.getOrPut(a, hit.entry.id);
+        if (!gop.found_existing) gop.value_ptr.* = .{ .entry = hit.entry, .tier = .deinflected, .reason = hit.reason };
+    }
+}
+
+/// Whether `a` and `b` are the same letters, upper and lower case alike
+/// (`lang.foldCase`), accents and all.
+fn eqlIgnoringCase(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        const x = lang.decodeAt(a, i);
+        const y = lang.decodeAt(b, j);
+        if (lang.foldCase(x.cp) != lang.foldCase(y.cp)) return false;
+        i += x.len;
+        j += y.len;
+    }
+    return i == a.len and j == b.len;
+}
+
 /// A search hit's reason: how far its spelling is from the query, and
 /// the form row it was reached through, if any.
 fn tierReason(a: std.mem.Allocator, tier: SearchTier, form: ?[]const u8) !?[]const u8 {
     const edits: ?[]const u8 = switch (tier) {
-        .exact, .prefix => null,
+        .exact, .deinflected, .prefix => null,
         .one_edit => "1 edit",
         .two_edits => "2 edits",
     };
@@ -1958,6 +2008,33 @@ const Search = struct {
         return rows;
     }
 
+    /// The rows for a form the search reached: `query`, and for Spanish,
+    /// when a rule made the form and nothing is spelled that way, the
+    /// rows spelled that way but for accents (`queryFolded`). A rule
+    /// can't know where the stress mark goes back on: rapidísimo comes
+    /// off as "rapido", which is rápido, and cafecito as "cafe".
+    fn queryForm(self: *Search, form: Form) ![]const Entry {
+        const rows = try self.query(form.text);
+        if (rows.len > 0 or form.chain.len == 0 or self.language != .es) return rows;
+        return self.queryFolded(form.text);
+    }
+
+    /// The rows whose term is `form` but for accents and case (`fold.zig`),
+    /// through the index's `search` table. Cached beside `query`'s.
+    fn queryFolded(self: *Search, form: []const u8) ![]const Entry {
+        const key = try std.mem.concat(self.scratch, u8, &.{ "\x00", form });
+        if (self.queried.get(key)) |rows| return rows;
+        const folded = try fold_mod.fold(self.scratch, form);
+        var rows: std.ArrayList(Entry) = .empty;
+        for (try foldEntryIds(self.scratch, self.dict, folded)) |id| {
+            const row = (try queryEntry(self.scratch, self.dict, id)) orelse continue;
+            if (!std.mem.eql(u8, try fold_mod.fold(self.scratch, row.term), folded)) continue;
+            try rows.append(self.scratch, row);
+        }
+        try self.queried.put(self.scratch, key, rows.items);
+        return rows.items;
+    }
+
     /// Deinflects `text` breadth-first, Yomitan's `transform` loop: every
     /// form reached is queried, every row whose class matches the form's
     /// conditions is offered, and every rule whose `conditions_in` matches
@@ -1994,7 +2071,7 @@ const Search = struct {
             // A copy, not a pointer: appending below can move the items.
             const form = queue.items[qi];
 
-            for (try self.query(form.text)) |row| {
+            for (try self.queryForm(form)) |row| {
                 const row_conditions = conditionsForRulesIn(self.language, row.rules);
                 if (!conditionsMatch(form.conditions, row_conditions)) continue;
                 // A form row (Häuser -> Haus) is a step towards the lemma,

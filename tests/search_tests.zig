@@ -87,7 +87,7 @@ pub fn searchFindsTheFoldedSpellingAndItsCompletionsTest(_: std.Io, alloc: std.m
     defer d.deinit();
     // Typed without the umlaut, the German way: kläffen exactly, then
     // what it starts.
-    const m = (try dict.search(alloc, &d, null, .rank, "klaeff", .{})).?;
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "klaeff", .{})).?;
     defer m.deinit(alloc);
     try testz.expectEqualStr(m.hits[0].entry.term, "kläffen");
     try testz.expectEqualStr(m.hits[1].entry.term, "Kläffer");
@@ -98,7 +98,7 @@ pub fn searchFindsATypoAfterTheExactMatchTest(_: std.Io, alloc: std.mem.Allocato
     var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
     defer d.deinit();
     // "klaffen" is a word of its own; kläffen (klaeffen) is one edit on.
-    const m = (try dict.search(alloc, &d, null, .rank, "klaffen", .{})).?;
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "klaffen", .{})).?;
     defer m.deinit(alloc);
     try testz.expectEqualStr(m.hits[0].entry.term, "klaffen");
     try testz.expectTrue(m.hits[0].exact);
@@ -106,7 +106,7 @@ pub fn searchFindsATypoAfterTheExactMatchTest(_: std.Io, alloc: std.mem.Allocato
     try testz.expectEqualStr(m.hits[1].reason.?, "1 edit");
 
     // Typos off: only the word itself.
-    const plain = (try dict.search(alloc, &d, null, .rank, "klaffen", .{ .typos = false })).?;
+    const plain = (try dict.search(alloc, &d, null, .rank, .de, "klaffen", .{ .typos = false })).?;
     defer plain.deinit(alloc);
     try testz.expectEqual(plain.hits.len, 1);
 }
@@ -114,7 +114,7 @@ pub fn searchFindsATypoAfterTheExactMatchTest(_: std.Io, alloc: std.mem.Allocato
 pub fn searchShowsAFormRowAsItsLemmaTest(_: std.Io, alloc: std.mem.Allocator) !void {
     var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
     defer d.deinit();
-    const m = (try dict.search(alloc, &d, null, .rank, "haeuser", .{})).?;
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "haeuser", .{})).?;
     defer m.deinit(alloc);
     try testz.expectEqualStr(m.hits[0].entry.term, "Haus");
     try testz.expectEqualStr(m.hits[0].reason.?, "Häuser: nominative plural");
@@ -126,7 +126,7 @@ pub fn searchFindsJapaneseByKatakanaReadingTest(_: std.Io, alloc: std.mem.Alloca
     ;
     var d = try dict.openMemory(alloc, &.{ja_bank}, &.{}, null);
     defer d.deinit();
-    const m = (try dict.search(alloc, &d, null, .rank, "ネコ", .{})).?;
+    const m = (try dict.search(alloc, &d, null, .rank, .ja, "ネコ", .{})).?;
     defer m.deinit(alloc);
     try testz.expectEqualStr(m.hits[0].entry.term, "猫");
 }
@@ -134,8 +134,8 @@ pub fn searchFindsJapaneseByKatakanaReadingTest(_: std.Io, alloc: std.mem.Alloca
 pub fn searchFindsNothingForNothingTest(_: std.Io, alloc: std.mem.Allocator) !void {
     var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
     defer d.deinit();
-    try testz.expectTrue((try dict.search(alloc, &d, null, .rank, "  ", .{})) == null);
-    try testz.expectTrue((try dict.search(alloc, &d, null, .rank, "xyzzy", .{})) == null);
+    try testz.expectTrue((try dict.search(alloc, &d, null, .rank, .de, "  ", .{})) == null);
+    try testz.expectTrue((try dict.search(alloc, &d, null, .rank, .de, "xyzzy", .{})) == null);
 }
 
 // ─── index states and migration ──────────────────────────────────────────
@@ -194,7 +194,7 @@ pub fn migrationAddsSearchToASchema6IndexTest(io: std.Io, alloc: std.mem.Allocat
     defer d.deinit();
     try testz.expectTrue(try dict.indexState(alloc, dir_path) == .ready);
 
-    const m = (try dict.search(alloc, &d, null, .rank, "klaeffen", .{})).?;
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "klaeffen", .{})).?;
     defer m.deinit(alloc);
     try testz.expectEqualStr(m.hits[0].entry.term, "kläffen");
 }
@@ -224,4 +224,37 @@ pub fn outdatedIndexWithNoBanksIsLeftAloneTest(io: std.Io, alloc: std.mem.Alloca
 
 pub fn indexStateOfAMissingIndexTest(_: std.Io, alloc: std.mem.Allocator) !void {
     try testz.expectTrue(try dict.indexState(alloc, "zig-cache/tmp/no_such_dictionary") == .missing);
+}
+
+pub fn searchListsTheDeinflectedWordAfterTheExactSpellingTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    var d = try dict.openMemory(alloc, &.{de_bank}, &.{}, null);
+    defer d.deinit();
+    // Not a spelling in the dictionary, but a tap on it would find
+    // kläffen: so does the search, first, with the rules as the reason.
+    const m = (try dict.search(alloc, &d, null, .rank, .de, "kläffende", .{})).?;
+    defer m.deinit(alloc);
+    try testz.expectEqualStr(m.hits[0].entry.term, "kläffen");
+    try testz.expectEqualStr(m.hits[0].reason.?, "present participle, declined");
+
+    // Off: only near spellings.
+    const near = (try dict.search(alloc, &d, null, .rank, .de, "kläffende", .{ .deinflect = false })).?;
+    defer near.deinit(alloc);
+    try testz.expectTrue(near.hits[0].reason != null and !std.mem.eql(u8, near.hits[0].reason.?, "present participle, declined"));
+}
+
+pub fn searchPutsTheSpellingAsTypedFirstTest(_: std.Io, alloc: std.mem.Allocator) !void {
+    const es_bank =
+        \\[["año","","n masc","n",0,["year"],0,""],
+        \\ ["ano","","n masc","n",0,["anus"],0,""]]
+    ;
+    var d = try dict.openMemory(alloc, &.{es_bank}, &.{}, null);
+    defer d.deinit();
+    // Both fold to "ano"; the one typed comes first, either way round.
+    const year = (try dict.search(alloc, &d, null, .rank, .es, "año", .{})).?;
+    defer year.deinit(alloc);
+    try testz.expectEqualStr(year.hits[0].entry.term, "año");
+    try testz.expectEqualStr(year.hits[1].entry.term, "ano");
+    const other = (try dict.search(alloc, &d, null, .rank, .es, "Ano", .{})).?;
+    defer other.deinit(alloc);
+    try testz.expectEqualStr(other.hits[0].entry.term, "ano");
 }
