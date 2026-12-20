@@ -39,4 +39,6 @@ pub const epub = @import("epub.zig");
 pub const sentences = @import("sentences.zig");
 pub const lang = @import("lang.zig");
 pub const latin = @import("latin.zig");
+pub const fold = @import("fold.zig");
+pub const fuzzy = @import("fuzzy.zig");
 

@@ -21,6 +21,7 @@ const all_tests = blk: {
         testz.Group{ .name = "Learn Tests", .tag = "learn", .mod = @import("./learn_tests.zig") },
         testz.Group{ .name = "EPUB Tests", .tag = "epub", .mod = @import("./epub_tests.zig") },
         testz.Group{ .name = "Language Tests", .tag = "lang", .mod = @import("./lang_tests.zig") },
+        testz.Group{ .name = "Search Tests", .tag = "search", .mod = @import("./search_tests.zig") },
         testz.Group{ .name = "Language Prompt Tests", .tag = "lang_prompt", .mod = @import("./lang_prompt_tests.zig") },
     }, .{});
 };

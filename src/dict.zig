@@ -168,6 +168,8 @@ const kana = @import("kana.zig");
 const lang = @import("lang.zig");
 const latin = @import("latin.zig");
 const latin_rules = @import("latin_rules.zig");
+const fold_mod = @import("fold.zig");
+const fuzzy = @import("fuzzy.zig");
 pub const Language = lang.Language;
 
 /// One tag on a headword or a sense, as a badge: `label` is what to show,
@@ -290,8 +292,17 @@ pub fn freeEntries(alloc: std.mem.Allocator, entries: []const Entry) void {
 /// (built on first open -- see `loadFromDir`) plus the one prepared
 /// statement `lookup` reuses for every candidate substring.
 pub const Dict = struct {
+    /// Owns `fold_index`.
+    alloc: std.mem.Allocator,
     db: sqlite.Db,
     lookup_stmt: sqlite.Stmt,
+    /// One `entries` row by id, for `search`.
+    entry_stmt: sqlite.Stmt,
+    /// The entry ids filed under one folded spelling, for `search`.
+    fold_stmt: sqlite.Stmt,
+    /// Every distinct folded spelling, loaded on the first `search` and
+    /// kept: see `fuzzy.zig`.
+    fold_index: ?fuzzy.Index = null,
     /// Queries `term_meta` -- the frequency table. Always prepared, since
     /// the table always exists as of schema 4; it simply finds nothing in a
     /// dictionary that shipped no `term_meta_bank_*.json`.
@@ -305,6 +316,9 @@ pub const Dict = struct {
     title: []const u8 = "",
 
     pub fn deinit(self: *Dict) void {
+        if (self.fold_index) |fi| fi.deinit(self.alloc);
+        self.entry_stmt.finalize();
+        self.fold_stmt.finalize();
         self.lookup_stmt.finalize();
         self.freq_stmt.finalize();
         self.tag_stmt.finalize();
@@ -1563,22 +1577,22 @@ pub fn lookupIn(
     // winners are copied out into `alloc` at the end.
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
-    var search: Search = .{ .scratch = arena.allocator(), .dict = dict, .language = language };
+    var walk: Search = .{ .scratch = arena.allocator(), .dict = dict, .language = language };
 
     if (language.spaced()) {
-        const ends = try latin.wordEnds(search.scratch, language, text, max_scan_words);
+        const ends = try latin.wordEnds(walk.scratch, language, text, max_scan_words);
         var li = ends.len;
         while (li > 0) {
             li -= 1;
-            search.source_len = ends[li];
-            for (try latin.variants(search.scratch, language, text[0..ends[li]])) |v| {
-                search.variant_steps = v.steps;
-                try search.collect(v.text);
+            walk.source_len = ends[li];
+            for (try latin.variants(walk.scratch, language, text[0..ends[li]])) |v| {
+                walk.variant_steps = v.steps;
+                try walk.collect(v.text);
             }
         }
-        if (language == .de and options.separable and ends.len > 0) try search.separatedPrefix(text, ends[0]);
-        if (language == .de and options.compounds and ends.len > 0 and !search.foundSpan(ends[0])) {
-            try search.compoundParts(text[0..ends[0]]);
+        if (language == .de and options.separable and ends.len > 0) try walk.separatedPrefix(text, ends[0]);
+        if (language == .de and options.compounds and ends.len > 0 and !walk.foundSpan(ends[0])) {
+            try walk.compoundParts(text[0..ends[0]]);
         }
     } else {
         var bounds: [max_scan_codepoints + 1]usize = undefined;
@@ -1595,15 +1609,15 @@ pub fn lookupIn(
         var li = n_bounds;
         while (li > 1) {
             li -= 1;
-            search.source_len = bounds[li];
-            for (try kana.variants(search.scratch, text[0..bounds[li]])) |v| {
-                search.variant_steps = v.steps;
-                try search.collect(v.text);
+            walk.source_len = bounds[li];
+            for (try kana.variants(walk.scratch, text[0..bounds[li]])) |v| {
+                walk.variant_steps = v.steps;
+                try walk.collect(v.text);
             }
         }
     }
 
-    const found = search.best.values();
+    const found = walk.best.values();
     if (found.len == 0) return null;
 
     // Frequency is read here, once per surviving candidate, rather than
@@ -1614,7 +1628,7 @@ pub fn lookupIn(
         for (found) |*c| {
             if (frequencyFor(f, order, c.entry.term, c.entry.reading)) |got| {
                 c.frequency = got.value;
-                c.frequency_display = try search.scratch.dupe(u8, got.display);
+                c.frequency_display = try walk.scratch.dupe(u8, got.display);
             }
         }
     }
@@ -1649,6 +1663,206 @@ pub fn lookupIn(
         alloc.free(owned);
     }
     return .{ .hits = owned, .groups = try groupHits(alloc, owned) };
+}
+
+// ─── search ──────────────────────────────────────────────────────────
+
+pub const SearchOptions = struct {
+    /// The most hits returned.
+    limit: usize = max_results,
+    /// Also offer the words the query is the start of.
+    prefix: bool = true,
+    /// Also offer the words a few edits from the query
+    /// (`fuzzy.maxDistanceFor`).
+    typos: bool = true,
+};
+
+/// How a `search` hit's spelling relates to the query, best first.
+const SearchTier = enum(u8) { exact, prefix, one_edit, two_edits };
+
+/// The dictionary searched for what the reader typed, rather than looked
+/// up from text: `query` folded (`fold.zig`) and matched against every
+/// headword and reading the same way, so case, umlauts typed as ae/oe/ue,
+/// accents and katakana don't matter. Nothing is deinflected -- the point
+/// is to see what's in the dictionary near a spelling the rules don't
+/// reach. Hits come in tiers, each by frequency within it:
+///
+/// 1. the query's own spelling;
+/// 2. the words it's the start of, shortest first (`prefix`);
+/// 3. the words one edit from it, then two (`typos`).
+///
+/// A form row (Häuser) is shown as its lemma, with the form and its
+/// grammar as the reason ("Häuser: nominative plural"); a typo hit's
+/// reason says how far it is ("1 edit"). Every hit's `source_len` is the
+/// whole query. Null when nothing matched.
+///
+/// The first call loads every folded spelling into memory (`fuzzy.Index`)
+/// and keeps it until the `Dict` is closed.
+pub fn search(
+    alloc: std.mem.Allocator,
+    dict: *Dict,
+    freq: ?*Dict,
+    order: FrequencyOrder,
+    query: []const u8,
+    options: SearchOptions,
+) !?Match {
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const q = try fold_mod.fold(a, std.mem.trim(u8, try latin.cleanUp(a, query), " "));
+    if (q.len == 0 or options.limit == 0) return null;
+    const index = try loadFoldIndex(dict);
+
+    // The spellings to fetch, best tier first.
+    const Pick = struct { spelling: usize, tier: SearchTier };
+    var picks: std.ArrayList(Pick) = .empty;
+    const first = index.lowerBound(q);
+    if (first < index.count() and std.mem.eql(u8, index.get(first), q)) {
+        try picks.append(a, .{ .spelling = first, .tier = .exact });
+    }
+    if (options.prefix) {
+        for (try fuzzy.prefixMatches(a, index, q, options.limit * 2)) |i| try picks.append(a, .{ .spelling = i, .tier = .prefix });
+    }
+    if (options.typos) {
+        const max = fuzzy.maxDistanceFor(std.unicode.utf8CountCodepoints(q) catch q.len);
+        if (max > 0) {
+            const found = try fuzzy.typoMatches(a, index, q, max, 4096);
+            for ([_]u8{ 1, 2 }) |want| {
+                for (found) |f| {
+                    if (f.distance != want) continue;
+                    try picks.append(a, .{ .spelling = f.spelling, .tier = if (want == 1) .one_edit else .two_edits });
+                }
+            }
+        }
+    }
+
+    // Their entries, a form row's lemma in its place; the best tier wins
+    // for an entry reached twice.
+    const Found = struct { entry: Entry, tier: SearchTier, reason: ?[]const u8, frequency: ?i64 = null, frequency_display: []const u8 = "" };
+    var found: std.AutoArrayHashMapUnmanaged(i64, Found) = .empty;
+    var tier_done: ?SearchTier = null;
+    for (picks.items) |pick| {
+        // Stop at a tier boundary once there are enough.
+        if (tier_done) |t| if (t != pick.tier and found.count() >= options.limit) break;
+        tier_done = pick.tier;
+        for (try foldEntryIds(a, dict, index.get(pick.spelling))) |id| {
+            const row = (try queryEntry(a, dict, id)) orelse continue;
+            if (row.redirects.len == 0) {
+                if (row.glossary.len == 0) continue;
+                const gop = try found.getOrPut(a, row.id);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .entry = row, .tier = pick.tier, .reason = try tierReason(a, pick.tier, null) };
+                continue;
+            }
+            for (row.redirects) |rd| {
+                const lemmas = (try queryTerm(a, dict, rd.lemma)) orelse continue;
+                const why = if (rd.reason.len > 0)
+                    try std.fmt.allocPrint(a, "{s}: {s}", .{ row.term, rd.reason })
+                else
+                    try std.fmt.allocPrint(a, "{s}: inflected form", .{row.term});
+                for (lemmas) |lemma| {
+                    if (lemma.redirects.len > 0 or lemma.glossary.len == 0) continue;
+                    if (!std.mem.eql(u8, lemma.term, rd.lemma)) continue;
+                    const gop = try found.getOrPut(a, lemma.id);
+                    if (!gop.found_existing) gop.value_ptr.* = .{ .entry = lemma, .tier = pick.tier, .reason = try tierReason(a, pick.tier, why) };
+                }
+            }
+        }
+    }
+    if (found.count() == 0) return null;
+
+    const all = found.values();
+    if (freq) |f| {
+        for (all) |*c| {
+            if (frequencyFor(f, order, c.entry.term, c.entry.reading)) |got| {
+                c.frequency = got.value;
+                c.frequency_display = try a.dupe(u8, got.display);
+            }
+        }
+    }
+    const Ctx = struct {
+        order: FrequencyOrder,
+        fn less(ctx: @This(), x: Found, y: Found) bool {
+            if (x.tier != y.tier) return @intFromEnum(x.tier) < @intFromEnum(y.tier);
+            if (x.frequency) |xf| {
+                if (y.frequency) |yf| {
+                    if (xf != yf) return ctx.order.moreCommon(xf, yf);
+                } else return true;
+            } else if (y.frequency != null) return false;
+            if (x.entry.term.len != y.entry.term.len) return x.entry.term.len < y.entry.term.len;
+            switch (std.ascii.orderIgnoreCase(x.entry.term, y.entry.term)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            }
+            if (x.entry.score != y.entry.score) return x.entry.score > y.entry.score;
+            return x.entry.id < y.entry.id;
+        }
+    };
+    std.mem.sort(Found, all, Ctx{ .order = order }, Ctx.less);
+
+    const n = @min(all.len, options.limit);
+    var hits: std.ArrayList(Hit) = .empty;
+    errdefer {
+        for (hits.items) |h| h.deinit(alloc);
+        hits.deinit(alloc);
+    }
+    for (all[0..n]) |c| {
+        const entry = try dupeEntry(alloc, c.entry);
+        errdefer entry.deinit(alloc);
+        const reason = if (c.reason) |r| try alloc.dupe(u8, r) else null;
+        errdefer if (reason) |r| alloc.free(r);
+        try hits.append(alloc, .{
+            .entry = entry,
+            .source_len = query.len,
+            .reason = reason,
+            .exact = c.tier == .exact,
+            .frequency = c.frequency,
+            .frequency_display = try alloc.dupe(u8, c.frequency_display),
+        });
+    }
+    const owned = try hits.toOwnedSlice(alloc);
+    errdefer {
+        for (owned) |h| h.deinit(alloc);
+        alloc.free(owned);
+    }
+    return .{ .hits = owned, .groups = try groupHits(alloc, owned) };
+}
+
+/// A search hit's reason: how far its spelling is from the query, and
+/// the form row it was reached through, if any.
+fn tierReason(a: std.mem.Allocator, tier: SearchTier, form: ?[]const u8) !?[]const u8 {
+    const edits: ?[]const u8 = switch (tier) {
+        .exact, .prefix => null,
+        .one_edit => "1 edit",
+        .two_edits => "2 edits",
+    };
+    if (edits) |e| {
+        if (form) |f| return try std.fmt.allocPrint(a, "{s}, {s}", .{ f, e });
+        return e;
+    }
+    return form;
+}
+
+/// `dict.fold_index`, loaded on first use.
+fn loadFoldIndex(dict: *Dict) !fuzzy.Index {
+    if (dict.fold_index) |fi| return fi;
+    var b: fuzzy.Builder = .{};
+    errdefer b.deinit(dict.alloc);
+    var stmt = try dict.db.prepare("SELECT DISTINCT fold FROM search ORDER BY fold");
+    defer stmt.finalize();
+    while (try stmt.step()) try b.append(dict.alloc, stmt.columnText(0));
+    dict.fold_index = try b.finish(dict.alloc);
+    return dict.fold_index.?;
+}
+
+/// The ids of the entries filed under the folded spelling `folded`.
+fn foldEntryIds(a: std.mem.Allocator, dict: *Dict, folded: []const u8) ![]const i64 {
+    dict.fold_stmt.reset();
+    try dict.fold_stmt.bindText(1, folded);
+    var out: std.ArrayList(i64) = .empty;
+    while (try dict.fold_stmt.step()) try out.append(a, dict.fold_stmt.columnInt64(0));
+    return out.items;
 }
 
 /// One way of reaching a dictionary row, before ranking. Everything in it
@@ -2228,26 +2442,39 @@ fn queryTerm(alloc: std.mem.Allocator, dict: *Dict, term: []const u8) !?[]Entry 
         out.deinit(alloc);
     }
     while (try dict.lookup_stmt.step()) {
-        const glossary = try splitGlossary(alloc, dict.lookup_stmt.columnText(4));
-        try out.append(alloc, .{
-            .id = dict.lookup_stmt.columnInt64(0),
-            .term = try alloc.dupe(u8, dict.lookup_stmt.columnText(1)),
-            .reading = try alloc.dupe(u8, dict.lookup_stmt.columnText(2)),
-            .rules = try alloc.dupe(u8, dict.lookup_stmt.columnText(3)),
-            .glossary = glossary,
-            .sense_tags = try decodeSenseTags(alloc, dict.lookup_stmt.columnText(7), glossary.len),
-            .tags = try resolveTags(alloc, dict, dict.lookup_stmt.columnText(8)),
-            .sequence = dict.lookup_stmt.columnInt64(5),
-            .score = dict.lookup_stmt.columnInt64(6),
-            .headline = try alloc.dupe(u8, dict.lookup_stmt.columnText(9)),
-            .redirects = try decodeRedirects(alloc, dict.lookup_stmt.columnText(10)),
-        });
+        try out.append(alloc, try readEntryRow(alloc, dict, dict.lookup_stmt));
     }
     if (out.items.len == 0) {
         out.deinit(alloc);
         return null;
     }
     return try out.toOwnedSlice(alloc);
+}
+
+/// The `entries` row `stmt` is on, its columns in `lookup_sql`'s order.
+fn readEntryRow(alloc: std.mem.Allocator, dict: *Dict, stmt: sqlite.Stmt) !Entry {
+    const glossary = try splitGlossary(alloc, stmt.columnText(4));
+    return .{
+        .id = stmt.columnInt64(0),
+        .term = try alloc.dupe(u8, stmt.columnText(1)),
+        .reading = try alloc.dupe(u8, stmt.columnText(2)),
+        .rules = try alloc.dupe(u8, stmt.columnText(3)),
+        .glossary = glossary,
+        .sense_tags = try decodeSenseTags(alloc, stmt.columnText(7), glossary.len),
+        .tags = try resolveTags(alloc, dict, stmt.columnText(8)),
+        .sequence = stmt.columnInt64(5),
+        .score = stmt.columnInt64(6),
+        .headline = try alloc.dupe(u8, stmt.columnText(9)),
+        .redirects = try decodeRedirects(alloc, stmt.columnText(10)),
+    };
+}
+
+/// The entry with row id `id`, or null. Reuses `dict.entry_stmt`.
+fn queryEntry(alloc: std.mem.Allocator, dict: *Dict, id: i64) !?Entry {
+    dict.entry_stmt.reset();
+    try dict.entry_stmt.bindInt64(1, id);
+    if (!try dict.entry_stmt.step()) return null;
+    return try readEntryRow(alloc, dict, dict.entry_stmt);
 }
 
 /// The `redirects` column: one item per redirect, joined by
@@ -2445,6 +2672,8 @@ fn joinRowTags(a: std.mem.Allocator, definition_tags: []const u8, term_tags: []c
 /// the module doc comment for why that split exists.
 fn insertTermBank(
     insert_stmt: sqlite.Stmt,
+    fold_stmt: sqlite.Stmt,
+    db: *sqlite.Db,
     scratch_backing: std.mem.Allocator,
     json: []const u8,
 ) std.mem.Allocator.Error!usize {
@@ -2472,9 +2701,10 @@ fn insertTermBank(
         // covers kana-only headwords too.
         const reading = jsonString(row.items[1]) orelse "";
 
+        const stored_reading = if (reading.len == 0) term else reading;
         insertRow(insert_stmt, .{
             .term = term,
-            .reading = if (reading.len == 0) term else reading,
+            .reading = stored_reading,
             .rules = jsonString(row.items[3]) orelse "",
             .glossary = try joinGlossary(sa, glossary.senses),
             .sequence = jsonInt(row.items[6]) orelse 0,
@@ -2489,6 +2719,11 @@ fn insertTermBank(
         };
         insert_stmt.reset();
         inserted += 1;
+        // A row without its folds is only missing from `search`: kept.
+        insertFolds(fold_stmt, sa, db.lastInsertRowid(), term, stored_reading) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
     }
     return inserted;
 }
@@ -3087,6 +3322,7 @@ const schema_sql =
     \\DROP TABLE IF EXISTS term_meta;
     \\DROP TABLE IF EXISTS meta;
     \\DROP TABLE IF EXISTS tags;
+    \\DROP TABLE IF EXISTS search;
     \\CREATE TABLE entries (
     \\  id INTEGER PRIMARY KEY,
     \\  term TEXT NOT NULL,
@@ -3114,6 +3350,13 @@ const schema_sql =
     \\  display TEXT NOT NULL
     \\);
     \\CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    \\
+++ search_table_sql;
+
+/// `search`: every row's term and reading folded (`fold.zig`), one row
+/// each (one in all when they fold alike), for `dict.search`.
+const search_table_sql =
+    \\CREATE TABLE search (fold TEXT NOT NULL, entry_id INTEGER NOT NULL);
 ;
 
 /// Bumped whenever `schema_sql` or what gets stored in it changes, so an
@@ -3126,8 +3369,15 @@ const schema_sql =
 /// `definitionTags` + `termTags`) and the `tags` table from
 /// `tag_bank_*.json`. 6 adds `headline` and `redirects` for the
 /// Wiktionary dictionaries (see `parseRedirect`); a schema 5 index is
-/// migrated in place (`migrate5`), since nothing in it needs either.
-pub const schema_version = "6";
+/// migrated in place, since nothing in it needs either. 7 adds `search`,
+/// the folded spellings `dict.search` matches on; a schema 5 or 6 index
+/// is migrated in place (`Migration`), since they're made from what's in
+/// `entries` already.
+pub const schema_version = "7";
+
+/// The oldest schema `Migration` can bring up to date. Anything older is
+/// `IndexState.outdated`: only a reinstall fixes it.
+const oldest_migratable_schema = 5;
 
 const insert_sql = "INSERT INTO entries (term, reading, rules, glossary, sequence, score, sense_tags, tags, headline, redirects) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
@@ -3151,7 +3401,14 @@ const index_sql =
     \\CREATE INDEX IF NOT EXISTS idx_entries_term ON entries(term);
     \\CREATE INDEX IF NOT EXISTS idx_entries_reading ON entries(reading);
     \\CREATE INDEX IF NOT EXISTS idx_term_meta_term ON term_meta(term);
+    \\CREATE INDEX IF NOT EXISTS idx_search_fold ON search(fold);
 ;
+
+const insert_fold_sql = "INSERT INTO search (fold, entry_id) VALUES (?, ?)";
+
+const entry_sql = "SELECT id, term, reading, rules, glossary, sequence, score, sense_tags, tags, headline, redirects FROM entries WHERE id = ?1";
+
+const fold_entries_sql = "SELECT entry_id FROM search WHERE fold = ?1";
 
 /// Writes the `meta` rows, `complete` last -- see `isBuilt`.
 fn writeMeta(db: *sqlite.Db, title: []const u8) !void {
@@ -3170,54 +3427,181 @@ fn writeMeta(db: *sqlite.Db, title: []const u8) !void {
     }
 }
 
-/// True once `build` has committed a full index -- the `meta` row it
-/// writes last, after the data and the index both exist, so a build
-/// interrupted partway through (crash, killed process) is never mistaken
-/// for a finished one. `prepare` itself fails on a brand new database
-/// (no `meta` table yet), which this treats the same as "not built".
-///
-/// An index from an older `schema_version` counts as not built, which
-/// sends it through the same drop-and-rebuild an interrupted build gets.
-fn isBuilt(db: *sqlite.Db) bool {
-    {
-        var complete = db.prepare("SELECT value FROM meta WHERE key = 'complete'") catch return false;
-        defer complete.finalize();
-        if (!(complete.step() catch false)) return false;
-    }
+/// What `index.sqlite3` holds, read without changing it.
+pub const IndexState = enum {
+    /// No index file.
+    missing,
+    /// A build that never finished: rebuilt from the bank files, if
+    /// they're still there.
+    incomplete,
+    /// Finished, at `schema_version`.
+    ready,
+    /// Finished at an older schema that `Migration` brings up to date in
+    /// place, from what's already in it.
+    upgradable,
+    /// Finished at a schema too old to migrate, or newer than this
+    /// version knows: only reinstalling it from its zip fixes it. Opening
+    /// leaves it alone (`error.IndexOutdated`), so a dictionary whose
+    /// bank files are gone isn't wiped.
+    outdated,
+};
 
-    var version_buf: [16]u8 = undefined;
-    const version = blk: {
-        var schema = db.prepare("SELECT value FROM meta WHERE key = 'schema'") catch return false;
-        defer schema.finalize();
-        if (!(schema.step() catch false)) return false;
-        const v = schema.columnText(0);
-        if (v.len > version_buf.len) return false;
-        @memcpy(version_buf[0..v.len], v);
-        break :blk version_buf[0..v.len];
-    };
-    if (std.mem.eql(u8, version, schema_version)) return true;
-    if (std.mem.eql(u8, version, "5")) return migrate5(db);
-    return false;
+/// The schema a finished index at `db` was built at, or null when it
+/// never finished (no `complete` row) or has no `meta` table at all.
+fn builtSchema(db: *sqlite.Db) ?u32 {
+    {
+        var complete = db.prepare("SELECT value FROM meta WHERE key = 'complete'") catch return null;
+        defer complete.finalize();
+        if (!(complete.step() catch false)) return null;
+    }
+    var schema = db.prepare("SELECT value FROM meta WHERE key = 'schema'") catch return null;
+    defer schema.finalize();
+    if (!(schema.step() catch false)) return null;
+    // An unreadable version counts as newer than anything: left alone.
+    return std.fmt.parseInt(u32, schema.columnText(0), 10) catch std.math.maxInt(u32);
 }
 
-/// Brings a finished schema 5 index up to 6: the two new columns, empty,
-/// which is what a rebuild would give every dictionary a schema 5 index
-/// was built from (none had Wiktionary grammar lines or redirects as far
-/// as this module read them). Saves reinstalling Jitendex -- in
-/// wns-reader, whose installs keep only the index, re-downloading it --
-/// for columns it never fills.
-fn migrate5(db: *sqlite.Db) bool {
-    db.exec(
-        \\BEGIN;
-        \\ALTER TABLE entries ADD COLUMN headline TEXT NOT NULL DEFAULT '';
-        \\ALTER TABLE entries ADD COLUMN redirects TEXT NOT NULL DEFAULT '';
-        \\UPDATE meta SET value = '6' WHERE key = 'schema';
-        \\COMMIT;
-    ) catch {
-        db.exec("ROLLBACK") catch {};
-        return false;
-    };
-    return true;
+fn stateOf(db: *sqlite.Db) IndexState {
+    const built = builtSchema(db) orelse return .incomplete;
+    const current = comptime std.fmt.parseInt(u32, schema_version, 10) catch unreachable;
+    if (built == current) return .ready;
+    if (built >= oldest_migratable_schema and built < current) return .upgradable;
+    return .outdated;
+}
+
+/// The state of the index in the dictionary directory `path`, without
+/// opening it for writing or changing anything.
+pub fn indexState(alloc: std.mem.Allocator, path: []const u8) !IndexState {
+    const db_path = try std.mem.concatWithSentinel(alloc, u8, &.{ path, "/", db_file_name }, 0);
+    defer alloc.free(db_path);
+    var db = sqlite.Db.open(db_path, sqlite.OPEN_READONLY) catch return .missing;
+    defer db.close();
+    return stateOf(&db);
+}
+
+/// Brings an `IndexState.upgradable` index up to `schema_version` in
+/// place, a slice of rows per `step` so a caller can show progress: what
+/// a reinstall would give it, without the bank files a reinstall needs.
+/// Everything happens in one transaction, committed by `finish`, so a
+/// migration that's interrupted leaves the index as it was.
+///
+/// - 5 to 6: the `headline` and `redirects` columns, empty -- what a
+///   rebuild gave every dictionary a schema 5 index was built from.
+/// - 6 to 7: `search`, every row's term and reading folded.
+pub const Migration = struct {
+    alloc: std.mem.Allocator,
+    db: sqlite.Db,
+    select_stmt: sqlite.Stmt,
+    insert_stmt: sqlite.Stmt,
+    /// The last `entries.id` done.
+    last_id: i64 = 0,
+    /// Rows done and in all, for progress.
+    done: usize = 0,
+    total: usize = 0,
+    finished_rows: bool = false,
+
+    /// Rows per `step`: a few hundred milliseconds on a phone.
+    pub const rows_per_step = 20_000;
+
+    /// Opens the index in `path` and starts migrating it. The index must
+    /// be `upgradable` (`error.NotUpgradable` otherwise).
+    pub fn begin(alloc: std.mem.Allocator, path: []const u8) !Migration {
+        const db_path = try std.mem.concatWithSentinel(alloc, u8, &.{ path, "/", db_file_name }, 0);
+        defer alloc.free(db_path);
+        var db = try sqlite.Db.open(db_path, sqlite.OPEN_READWRITE);
+        errdefer db.close();
+        return beginOn(alloc, db);
+    }
+
+    fn beginOn(alloc: std.mem.Allocator, db_in: sqlite.Db) !Migration {
+        var db = db_in;
+        if (stateOf(&db) != .upgradable) return error.NotUpgradable;
+        const built = builtSchema(&db).?;
+        try db.exec("BEGIN");
+        errdefer db.exec("ROLLBACK") catch {};
+        if (built < 6) {
+            try db.exec(
+                \\ALTER TABLE entries ADD COLUMN headline TEXT NOT NULL DEFAULT '';
+                \\ALTER TABLE entries ADD COLUMN redirects TEXT NOT NULL DEFAULT '';
+            );
+        }
+        try db.exec("DROP TABLE IF EXISTS search;\n" ++ search_table_sql);
+
+        var total: usize = 0;
+        {
+            var count = try db.prepare("SELECT COUNT(*) FROM entries");
+            defer count.finalize();
+            if (try count.step()) total = @intCast(count.columnInt64(0));
+        }
+        const select_stmt = try db.prepare("SELECT id, term, reading FROM entries WHERE id > ?1 ORDER BY id LIMIT ?2");
+        errdefer select_stmt.finalize();
+        const insert_stmt = try db.prepare(insert_fold_sql);
+        return .{ .alloc = alloc, .db = db, .select_stmt = select_stmt, .insert_stmt = insert_stmt, .total = total };
+    }
+
+    pub fn isDone(self: *const Migration) bool {
+        return self.finished_rows;
+    }
+
+    /// Folds the next `rows_per_step` rows.
+    pub fn step(self: *Migration) !void {
+        if (self.finished_rows) return;
+        var scratch: std.heap.ArenaAllocator = .init(self.alloc);
+        defer scratch.deinit();
+        self.select_stmt.reset();
+        try self.select_stmt.bindInt64(1, self.last_id);
+        try self.select_stmt.bindInt64(2, rows_per_step);
+        var n: usize = 0;
+        while (try self.select_stmt.step()) {
+            const id = self.select_stmt.columnInt64(0);
+            try insertFolds(self.insert_stmt, scratch.allocator(), id, self.select_stmt.columnText(1), self.select_stmt.columnText(2));
+            self.last_id = id;
+            n += 1;
+        }
+        self.done += n;
+        if (n < rows_per_step) self.finished_rows = true;
+    }
+
+    /// Indexes, marks the index current, commits, and returns it open.
+    /// Consumes `self`; do not call `deinit` afterward.
+    pub fn finish(self: *Migration) !Dict {
+        while (!self.finished_rows) try self.step();
+        self.select_stmt.finalize();
+        self.insert_stmt.finalize();
+        self.db.exec(index_sql ++ "UPDATE meta SET value = '" ++ schema_version ++ "' WHERE key = 'schema';\nCOMMIT;") catch |err| {
+            self.db.exec("ROLLBACK") catch {};
+            self.db.close();
+            return err;
+        };
+        // Closes the connection itself if it fails.
+        return openExisting(self.alloc, self.db);
+    }
+
+    /// Abandons the migration: the index is left as it was.
+    pub fn deinit(self: *Migration) void {
+        self.select_stmt.finalize();
+        self.insert_stmt.finalize();
+        self.db.exec("ROLLBACK") catch {};
+        self.db.close();
+    }
+};
+
+/// Adds `search` rows for one `entries` row: its term folded, and its
+/// reading folded when that's different.
+fn insertFolds(stmt: sqlite.Stmt, scratch: std.mem.Allocator, id: i64, term: []const u8, reading: []const u8) !void {
+    const term_fold = try fold_mod.fold(scratch, term);
+    try insertFold(stmt, term_fold, id);
+    if (reading.len == 0) return;
+    const reading_fold = try fold_mod.fold(scratch, reading);
+    if (!std.mem.eql(u8, reading_fold, term_fold)) try insertFold(stmt, reading_fold, id);
+}
+
+fn insertFold(stmt: sqlite.Stmt, folded: []const u8, id: i64) !void {
+    if (folded.len == 0) return;
+    defer stmt.reset();
+    try stmt.bindText(1, folded);
+    try stmt.bindInt64(2, id);
+    _ = try stmt.step();
 }
 
 /// An in-progress build, one `term_bank_*.json` file at a time --
@@ -3233,6 +3617,7 @@ pub const Builder = struct {
     dir: std.Io.Dir,
     db: sqlite.Db,
     insert_stmt: sqlite.Stmt,
+    insert_fold_stmt: sqlite.Stmt,
     insert_meta_stmt: sqlite.Stmt,
     insert_tag_stmt: sqlite.Stmt,
     /// Every `term_bank_*.json`, `term_meta_bank_*.json` and
@@ -3275,7 +3660,7 @@ pub const Builder = struct {
         } else if (isTagBankName(name)) {
             _ = try insertTagBank(self.insert_tag_stmt, self.alloc, bytes);
         } else {
-            self.terms_indexed += try insertTermBank(self.insert_stmt, self.alloc, bytes);
+            self.terms_indexed += try insertTermBank(self.insert_stmt, self.insert_fold_stmt, &self.db, self.alloc, bytes);
         }
     }
 
@@ -3284,6 +3669,7 @@ pub const Builder = struct {
     /// `deinit` afterward.
     pub fn finish(self: *Builder) !Dict {
         self.insert_stmt.finalize();
+        self.insert_fold_stmt.finalize();
         self.insert_meta_stmt.finalize();
         self.insert_tag_stmt.finalize();
         try self.db.exec("COMMIT");
@@ -3303,6 +3689,7 @@ pub const Builder = struct {
     /// `finish`.
     pub fn deinit(self: *Builder) void {
         self.insert_stmt.finalize();
+        self.insert_fold_stmt.finalize();
         self.insert_meta_stmt.finalize();
         self.insert_tag_stmt.finalize();
         self.db.exec("ROLLBACK") catch {};
@@ -3333,6 +3720,8 @@ fn beginBuild(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Builder {
     try db.exec("BEGIN");
     const insert_stmt = try db.prepare(insert_sql);
     errdefer insert_stmt.finalize();
+    const insert_fold_stmt = try db.prepare(insert_fold_sql);
+    errdefer insert_fold_stmt.finalize();
     const insert_meta_stmt = try db.prepare(insert_meta_sql);
     errdefer insert_meta_stmt.finalize();
     const insert_tag_stmt = try db.prepare(insert_tag_sql);
@@ -3367,6 +3756,7 @@ fn beginBuild(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Builder {
         .dir = dir,
         .db = db,
         .insert_stmt = insert_stmt,
+        .insert_fold_stmt = insert_fold_stmt,
         .insert_meta_stmt = insert_meta_stmt,
         .insert_tag_stmt = insert_tag_stmt,
         .files = files,
@@ -3400,14 +3790,21 @@ fn openExisting(alloc: std.mem.Allocator, db: sqlite.Db) !Dict {
     errdefer freq_stmt.finalize();
     const tag_stmt = try d.prepare(tag_sql);
     errdefer tag_stmt.finalize();
+    const entry_stmt = try d.prepare(entry_sql);
+    errdefer entry_stmt.finalize();
+    const fold_stmt = try d.prepare(fold_entries_sql);
+    errdefer fold_stmt.finalize();
 
     var title_arena: std.heap.ArenaAllocator = .init(alloc);
     errdefer title_arena.deinit();
     const title = readTitle(title_arena.allocator(), &d) catch "";
 
     return .{
+        .alloc = alloc,
         .db = d,
         .lookup_stmt = lookup_stmt,
+        .entry_stmt = entry_stmt,
+        .fold_stmt = fold_stmt,
         .freq_stmt = freq_stmt,
         .tag_stmt = tag_stmt,
         .title_arena = title_arena,
@@ -3415,31 +3812,59 @@ fn openExisting(alloc: std.mem.Allocator, db: sqlite.Db) !Dict {
     };
 }
 
-/// Either the dictionary directory at `path` was already built and is
-/// now open, or it wasn't and a `Builder` is ready to start on it --
-/// `ui.zig`'s `loadDict` uses this to decide whether to show a
-/// build-progress panel at all.
+/// What opening a dictionary directory found: a finished index, now
+/// open; one at an older schema, ready to be migrated (`Migration`); or
+/// none, and a `Builder` ready to start on the bank files.
 pub const Load = union(enum) {
     ready: Dict,
+    upgrading: Migration,
     building: Builder,
 };
 
 /// Opens `<path>/index.sqlite3` (an already *unzipped* Yomitan
 /// dictionary directory, not the zip itself -- see the module doc
-/// comment) and checks whether it already holds a finished build.
+/// comment) and checks what it holds (`IndexState`):
+///
+/// - `ready`: opened.
+/// - `upgradable`: a `Migration` begun on it.
+/// - `missing` or `incomplete`: a `Builder` begun on the bank files.
+/// - `outdated`: rebuilt from the bank files when the directory has
+///   any, and otherwise `error.IndexOutdated`, untouched -- an installed
+///   dictionary whose JSON was deleted (wns-reader, gw-read's zips) has
+///   nothing to rebuild from, and dropping its tables would only lose it.
 pub fn openOrBeginBuild(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Load {
     const db_path = try std.mem.concatWithSentinel(alloc, u8, &.{ path, "/", db_file_name }, 0);
     defer alloc.free(db_path);
     var db = try sqlite.Db.open(db_path, sqlite.OPEN_READWRITE | sqlite.OPEN_CREATE);
 
-    if (isBuilt(&db)) return .{ .ready = try openExisting(alloc, db) };
-
-    // Not built (or built by a version whose `complete` marker never
-    // landed): this connection isn't needed any more -- `beginBuild`
-    // reopens its own, alongside the directory handle a `Builder` also
-    // needs and this check never touched.
+    switch (stateOf(&db)) {
+        .ready => return .{ .ready = try openExisting(alloc, db) },
+        .upgradable => {
+            errdefer db.close();
+            return .{ .upgrading = try Migration.beginOn(alloc, db) };
+        },
+        .outdated => if (!try hasBankFiles(io, path)) {
+            db.close();
+            return error.IndexOutdated;
+        },
+        .missing, .incomplete => {},
+    }
+    // This connection isn't needed any more -- `beginBuild` reopens its
+    // own, alongside the directory handle a `Builder` also needs.
     db.close();
     return .{ .building = try beginBuild(alloc, io, path) };
+}
+
+/// Whether the directory `path` holds any bank file to build from.
+fn hasBankFiles(io: std.Io, path: []const u8) !bool {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |raw| {
+        if (raw.kind != .file) continue;
+        if (isTermBankName(raw.name) or isTermMetaBankName(raw.name) or isTagBankName(raw.name)) return true;
+    }
+    return false;
 }
 
 /// Opens the dictionary directory at `path`, building `index.sqlite3`
@@ -3451,6 +3876,10 @@ pub fn openOrBeginBuild(alloc: std.mem.Allocator, io: std.Io, path: []const u8) 
 pub fn loadFromDir(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Dict {
     switch (try openOrBeginBuild(alloc, io, path)) {
         .ready => |d| return d,
+        .upgrading => |m| {
+            var migration = m;
+            return migration.finish();
+        },
         .building => |built| {
             var b = built;
             errdefer b.deinit();
@@ -3502,8 +3931,10 @@ fn fillMemory(
     try db.exec(schema_sql);
     try db.exec("BEGIN");
     const insert_stmt = try db.prepare(insert_sql);
-    for (term_bank_jsons) |j| _ = try insertTermBank(insert_stmt, alloc, j);
+    const insert_fold_stmt = try db.prepare(insert_fold_sql);
+    for (term_bank_jsons) |j| _ = try insertTermBank(insert_stmt, insert_fold_stmt, db, alloc, j);
     insert_stmt.finalize();
+    insert_fold_stmt.finalize();
     const insert_meta_stmt = try db.prepare(insert_meta_sql);
     for (term_meta_bank_jsons) |j| _ = try insertTermMetaBank(insert_meta_stmt, alloc, j);
     insert_meta_stmt.finalize();

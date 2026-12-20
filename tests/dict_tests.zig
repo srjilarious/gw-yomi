@@ -1512,7 +1512,7 @@ pub fn dictBuilderStepsOneFileAtATimeThenOpensReadyTest(io: std.Io, alloc: std.m
     var load = try dict.openOrBeginBuild(alloc, io, dir_path);
     var b = switch (load) {
         .building => |built| built,
-        .ready => return error.TestExpectedABuildToStart,
+        .ready, .upgrading => return error.TestExpectedABuildToStart,
     };
     errdefer b.deinit();
 
@@ -1546,6 +1546,6 @@ pub fn dictBuilderStepsOneFileAtATimeThenOpensReadyTest(io: std.Io, alloc: std.m
             var r = ready;
             r.deinit();
         },
-        .building => return error.TestExpectedTheIndexToAlreadyBeBuilt,
+        .building, .upgrading => return error.TestExpectedTheIndexToAlreadyBeBuilt,
     }
 }

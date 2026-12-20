@@ -48,6 +48,11 @@ pub const Db = struct {
         if (rc != c.SQLITE_OK) return error.Sqlite;
     }
 
+    /// The rowid of the last row this connection inserted.
+    pub fn lastInsertRowid(self: *Db) i64 {
+        return c.sqlite3_last_insert_rowid(self.handle);
+    }
+
     pub fn prepare(self: *Db, sql: [:0]const u8) Error!Stmt {
         var stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len + 1), &stmt, null);

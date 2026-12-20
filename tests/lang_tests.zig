@@ -447,13 +447,19 @@ pub fn dictMigratesASchema5IndexInPlaceTest(io: std.Io, alloc: std.mem.Allocator
         );
     }
     switch (try dict.openOrBeginBuild(alloc, io, dir_path)) {
-        .ready => |ready| {
-            var d = ready;
+        .upgrading => |migration| {
+            var mig = migration;
+            var d = try mig.finish();
             defer d.deinit();
             const m = (try dict.lookup(alloc, &d, null, .rank, "猫")).?;
             defer m.deinit(alloc);
             try testz.expectEqualStr(m.hits[0].entry.glossary[0], "cat");
             try testz.expectEqualStr(m.hits[0].entry.headline, "");
+        },
+        .ready => |r| {
+            var d = r;
+            d.deinit();
+            return error.NotMigrated;
         },
         .building => |b| {
             var builder = b;
